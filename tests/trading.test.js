@@ -239,3 +239,31 @@ test("فید در حالت خودکار: گزارش خرید و فروش (با �
   assert.ok(close); assert.equal(close.severity, "good"); assert.match(close.title, /حد سود/); assert.ok(close.lines.some((x) => /سود\/زیان خالص/.test(x)));
   assert.ok(Date.parse(f.latestImportantAt) >= Date.parse(close.t));
 });
+
+// ---------- sellExternal: «حالت خودکار» همان فروشی را اجرا کند که «حالت پیشنهاد» می‌گوید ----------
+function findSell() { for (let k = 100; k < series.length; k++) { const p = series.slice(0, k); const r = analyzeCandles(p, { hasOhlc: true, hasVolume: true }, { ...DEFAULT_SETTINGS, coins: ["btc"] }, { holding: true, nowMs: p[k - 1].t + H }); if (r.signal === "sell") return k; } return -1; }
+const SELL_K = findSell();
+
+test("sellExternal=true: سیگنال فروش، موجودی کیف پول (بدون موقعیت مدیریت‌شده) را در حالت واقعی می‌فروشد", async () => {
+  assert.ok(SELL_K > 0, "داده‌ی تست سیگنال فروش دارد");
+  const S = setup({ envExtra: LIVE_ENV, k: SELL_K }); S.st.balances.btc = 10;
+  await S.api("PUT", "/settings", { sellExternal: true }); await goLive(S);
+  await S.tr.tick({ forceAnalysis: true });
+  const sells = S.st.calls.filter((x) => x.side === "sell"); assert.equal(sells.length, 1); assert.equal(sells[0].isExit, true); assert.equal(Number(sells[0].amount), 10);
+  const sg = (await S.api("GET", "/signals")).items.find((x) => x.signal === "sell"); assert.equal(sg.status, "executed");
+  S.st.now += 60_000; await S.tr.tick({ forceAnalysis: true });
+  assert.equal(S.st.calls.filter((x) => x.side === "sell").length, 1, "تکرار نباید سفارش دوم بسازد");
+});
+
+test("sellExternal=false (پیش‌فرض): موجودی کیف پول در حالت واقعی فروخته نمی‌شود (رفتار قبلی)", async () => {
+  const S = setup({ envExtra: LIVE_ENV, k: SELL_K }); S.st.balances.btc = 10; await goLive(S);
+  await S.tr.tick({ forceAnalysis: true });
+  assert.equal(S.st.calls.filter((x) => x.side === "sell").length, 0);
+});
+
+test("sellExternal=true: توقف اضطراری/موتور خاموش → فروش انجام نمی‌شود", async () => {
+  const S = setup({ envExtra: LIVE_ENV, k: SELL_K }); S.st.balances.btc = 10;
+  await S.api("PUT", "/settings", { sellExternal: true }); await goLive(S); await S.api("POST", "/stop");
+  await S.tr.tick({ forceAnalysis: true });
+  assert.equal(S.st.calls.filter((x) => x.side === "sell").length, 0);
+});
