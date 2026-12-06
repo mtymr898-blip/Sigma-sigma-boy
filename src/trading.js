@@ -11,7 +11,7 @@
 import { DEFAULT_SETTINGS, TF_MS, validateSettings, analyzeCandles, evaluateSignalOutcome, evaluateRisk, backtest } from "./engine.js";
 
 export const LIVE_CONFIRM_PHRASE = "ACTIVATE LIVE TRADING";
-const K = { settings: "eng:settings", ctl: "eng:ctl", state: "eng:state", signals: "eng:signals", trades: "eng:trades", events: "eng:events", dca: "eng:dca" };
+const K = { settings: "eng:settings", ctl: "eng:ctl", state: "eng:state", signals: "eng:signals", trades: "eng:trades", events: "eng:events", dca: "eng:dca", btc: "eng:btc" };
 const CAP = { signals: 500, trades: 1000, events: 500 };
 const LIVE_OPEN = ["open", "holding", "closing", "pending_entry", "needs_review"];
 const DEFAULT_CTL = { mode: "suggest", running: true, killed: false, killReason: null, killedAt: null, liveConfirmedAt: null, updatedAt: null };
@@ -361,6 +361,75 @@ export function createTrading(deps) {
       if (!changed) await addEvent("restart_pause", "پس از راه‌اندازی مجدد سرور، موتور (حالت واقعی) متوقف شد؛ برای ادامه باید دستی شروع شود.");
     }
   }
+
+  // ======================= حالت «بیتکوین» (نگهبان) =======================
+  // هر ~۱ ثانیه قیمت بیتکوین (میانگین بهترین خرید/فروش) خوانده و با بررسی قبلی مقایسه می‌شود:
+  //   افت ≥ گام  → فروش کل موجودی بیتکوین؛   رشد ≥ گام → خرید با کل تومان در دسترس (حداکثر سقف سفارش سرور).
+  // همه‌ی دروازه‌های واقعی (قفل سرور، تأیید صریح، توقف اضطراری، سقف مبلغ، شناسه‌ی یکتای سفارش، تأیید پرشدن) همان‌ها هستند.
+  // کارمزد در سود/زیان محاسبه‌شده لحاظ نیست (والکس آن را در پاسخ نمی‌دهد).
+  const BTC_ID = "btc"; const irDay = (t) => new Date(t + 12600000).toISOString().slice(0, 10);
+  let btcBusy = false, btcPrev = null, btcMemAt = 0, btcMemMode = "suggest", btcBackoffUntil = 0, btcFails = 0, btcLast = null, btcLastErr = null; const btcBlockAt = {};
+  async function btcLoad() { const B = await load(K.btc, { day: null, ordersToday: 0, pnlToday: 0, pnlTotal: 0, cost: null, seq: 0, trades: [] }); const d = irDay(now()); if (B.day !== d) { B.day = d; B.ordersToday = 0; B.pnlToday = 0; } return B; }
+  async function btcQuote() {
+    if (deps.fastQuote) { const q = await deps.fastQuote(BTC_ID); if (!q || !(q.price > 0)) throw new Error("قیمت بیتکوین نامعتبر است."); return q; }
+    const mk = await getMarkets(); const info = marketInfo(mk, BTC_ID); if (!info || info.stale) throw new Error("قیمت بیتکوین در دسترس نیست یا کهنه است.");
+    return { price: info.bid > 0 && info.ask > 0 ? (info.bid + info.ask) / 2 : info.price, bid: info.bid, ask: info.ask };
+  }
+  async function btcHalt(ctl, type, message) { ctl.running = false; await patchCtl((c) => { c.running = false; }); await addEvent(type, message); btcPrev = null; }
+  async function btcTick() {
+    if (btcBusy) return { skipped: "busy" };
+    const t0 = now(); if (btcMemMode !== "btc" && t0 - btcMemAt < 5000) return { idle: true };
+    btcBusy = true;
+    try {
+      const ctl = await getCtl(); btcMemAt = t0; btcMemMode = ctl.mode;
+      if (ctl.mode !== "btc" || !ctl.running || ctl.killed) { btcPrev = null; return { idle: true }; }
+      if (t0 < btcBackoffUntil) return { backoff: true };
+      const s = await getSettings(); let q;
+      try { q = await btcQuote(); } catch (e) { btcLastErr = { at: iso(t0), message: errMsg(e) }; btcPrev = null; return { error: true }; }
+      const p = q.price, prev = btcPrev; btcPrev = p; btcLast = { price: p, bid: q.bid, ask: q.ask, at: iso(t0) };
+      if (prev == null) return { baseline: true };
+      const d = p - prev; if (d > -s.btcStepIrt && d < s.btcStepIrt) return { hold: true };
+      return await btcAct(d < 0 ? "sell" : "buy", q, s, ctl, d);
+    } finally { btcBusy = false; }
+  }
+  async function btcAct(side, q, s, ctl, delta) {
+    const gate = liveGate(ctl); const B = await btcLoad();
+    if (!gate.serverUnlocked || !gate.confirmed) { await btcHalt(ctl, "risk_halt", "حالت بیتکوین: قفل سرور یا تأیید صریح برقرار نیست؛ متوقف شد."); return { halted: true }; }
+    if (B.ordersToday >= s.btcMaxOrdersPerDay) { await btcHalt(ctl, "risk_halt", `حالت بیتکوین: سقف ${s.btcMaxOrdersPerDay} سفارش در روز پر شد؛ متوقف شد.`); return { halted: true }; }
+    if (B.pnlToday <= -s.maxDailyLossIrt) { await btcHalt(ctl, "risk_halt", `حالت بیتکوین: زیان امروز به سقف ${s.maxDailyLossIrt} تومان رسید؛ متوقف شد.`); return { halted: true }; }
+    let info, bal;
+    try { const mk = await getMarkets(); info = marketInfo(mk, BTC_ID); if (!info) throw new Error("اطلاعات بازار بیتکوین موجود نیست."); bal = await getBalances(); }
+    catch (e) { btcLastErr = { at: iso(now()), message: errMsg(e) }; btcBackoffUntil = now() + 3000; return { error: true }; }
+    const slipv = slip(s), dp = stepDp(info); let qty, budgetNote = "";
+    if (side === "sell") { const w = bal.find((x) => x.cur === BTC_ID); qty = floorQty(w ? w.available : 0, info.step); if (!(qty > 0) || qty < info.minQty || qty * q.bid < info.minNotional) return { noop: "nothing_to_sell" }; }
+    else {
+      const w = bal.find((x) => x.cur === "tmn"); const cap = tradingState().cap || Infinity; const budget = Math.min((w ? w.available : 0) * 0.995, cap * 0.99);
+      qty = floorQty(budget / (q.ask * (1 + slipv)), info.step); if (!(qty > 0) || qty < info.minQty || qty * q.ask < info.minNotional) return { noop: "no_toman" };
+    }
+    B.seq += 1; const id = "bt" + hashId(`${B.seq}|${side}|${now()}`); const qStr = decimalStr(qty, dp); let res;
+    btcPrev = null; // بعد از هر اقدام، مقایسه از قیمت تازه شروع می‌شود
+    try { res = await placeLiveOrder({ coinId: BTC_ID, side, amount: qStr, id, isExit: side === "sell" }); }
+    catch (e) {
+      await save(K.btc, B);
+      if (liveError(e) === "unknown") { const st0 = await load(K.state, {}); await pauseForReview({ ctl, state: st0 }, `حالت بیتکوین: نتیجه‌ی سفارش ${side === "sell" ? "فروش" : "خرید"} نامشخص است؛ در والکس بررسی کنید.`); await save(K.state, st0); return { review: true }; }
+      btcFails += 1; btcLastErr = { at: iso(now()), message: errMsg(e) }; btcBackoffUntil = now() + (e && e.status === 429 ? 15000 : 3000);
+      const k = errMsg(e); if (now() - (btcBlockAt[k] || 0) > 30000) { btcBlockAt[k] = now(); await addEvent("risk_block", `حالت بیتکوین: سفارش ${side === "sell" ? "فروش" : "خرید"} انجام نشد: ${k}`); }
+      if (btcFails >= 5) { btcFails = 0; await btcHalt(ctl, "risk_halt", "حالت بیتکوین: ۵ خطای پیاپی در ثبت سفارش؛ متوقف شد."); }
+      return { failed: true };
+    }
+    const f = res && res.fill;
+    if (!res.verified || !f || f.active || !(f.matched > 0)) { await save(K.btc, B); const st0 = await load(K.state, {}); await pauseForReview({ ctl, state: st0 }, "حالت بیتکوین: اجرای سفارش تأیید نشد؛ بررسی دستی لازم است."); await save(K.state, st0); return { review: true }; }
+    btcFails = 0; const value = Number(f.execSum) > 0 ? Number(f.execSum) : Number(f.matched) * Number(f.execPrice); let pnl = null;
+    if (side === "buy") B.cost = value; else { if (B.cost != null) { pnl = value - B.cost; B.pnlToday += pnl; B.pnlTotal += pnl; } B.cost = null; }
+    B.ordersToday += 1; B.trades.push({ t: iso(now()), side, qty: Number(f.matched), price: Number(f.execPrice) || q.price, valueIrt: Math.round(value), pnlIrt: pnl == null ? null : Math.round(pnl), deltaIrt: Math.round(delta) });
+    B.trades = B.trades.slice(-500); await save(K.btc, B);
+    return { traded: side };
+  }
+  async function btcReport() {
+    const ctl = await getCtl(), s = await getSettings(), B = await btcLoad();
+    return { mode: ctl.mode, active: ctl.mode === "btc", running: ctl.running, killed: ctl.killed, stepIrt: s.btcStepIrt, maxOrdersPerDay: s.btcMaxOrdersPerDay, maxDailyLossIrt: s.maxDailyLossIrt, serverCapIrt: tradingState().cap,
+      last: btcLast, lastError: btcLastErr, ordersToday: B.ordersToday, pnlTodayIrt: Math.round(B.pnlToday), pnlTotalIrt: Math.round(B.pnlTotal), pnlNote: "سود/زیان بدون کارمزد؛ فقط برای معامله‌هایی که خرید آن‌ها را همین حالت انجام داده.", trades: B.trades.slice(-100).reverse() };
+  }
   async function tick(opts = {}) {
     if (tickRunning) return { skipped: "busy" };
     tickRunning = true;
@@ -368,7 +437,8 @@ export function createTrading(deps) {
   }
   async function tickInner({ forceAnalysis = false } = {}) {
     const t = now(); lastTickAt = t; await recoverOnce(); // (در صورت اجرای قبلی از handle، بی‌اثر است)
-    const ctl = await getCtl(); const s = await getSettings();
+    const ctl = await getCtl(); if (ctl.mode === "btc") return { btc: true }; // حالت بیتکوین حلقه‌ی ۱ثانیه‌ای خودش را دارد
+    const s = await getSettings();
     const state = await load(K.state, {}); const trades = await load(K.trades, []);
     const hasOpen = trades.some((x) => x.mode === ctl.mode && x.status === "open");
     const manage = ctl.mode !== "suggest" && (ctl.running || s.onStop === "manage") && hasOpen;
@@ -530,6 +600,7 @@ export function createTrading(deps) {
         return { items: all.slice(0, limitN), total: all.length };
       }
       case "GET /performance": { const trades = await load(K.trades, []); return { live: perf(trades, "live") }; }
+      case "GET /btc": return btcReport();
       case "GET /events": { const ev = await load(K.events, []); return { items: ev.slice(-100).reverse() }; }
       case "POST /analyze": { limit("analyze", 10); return { result: await tick({ forceAnalysis: true }), status: await buildStatus() }; }
       case "POST /mode": return setMode(body);
@@ -552,25 +623,25 @@ export function createTrading(deps) {
 
   async function setMode(body) {
     limit("ctl", 20);
-    const mode = body && body.mode; if (!["suggest", "live"].includes(mode)) throw bad(400, "INVALID_MODE", "حالت باید suggest یا live باشد.");
+    const mode = body && body.mode; if (!["suggest", "live", "btc"].includes(mode)) throw bad(400, "INVALID_MODE", "حالت باید suggest یا live باشد.");
     const trades = await load(K.trades, []); const ctl = await getCtl();
     const blocking = trades.filter((x) => x.mode !== mode && LIVE_OPEN.includes(x.status));
     if (blocking.length) throw bad(409, "OPEN_POSITIONS_OTHER_MODE", `${blocking.length} موقعیت باز یا نامشخص در حالت «${blocking[0].mode}» وجود دارد؛ ابتدا آن‌ها را ببندید/بررسی کنید.`);
-    if (mode === "live") {
+    if (mode === "live" || mode === "btc") {
       const gate = liveGate(ctl);
       if (!gate.serverUnlocked) throw bad(403, "LIVE_LOCKED_BY_SERVER", "معامله‌ی واقعی در تنظیمات سرور فعال نیست (TRADING_ENABLED و AUTO_TRADING_ENABLED باید true باشند و کلید API/سقف سفارش تنظیم شده باشد).", { public: { reasons: gate.reasons } });
       if (body.confirm !== LIVE_CONFIRM_PHRASE || body.ack !== true) throw bad(400, "CONFIRM_REQUIRED", `برای فعال‌سازی حالت واقعی باید عبارت دقیق «${LIVE_CONFIRM_PHRASE}» را بفرستید و ack=true بگذارید.`);
       if (ctl.killed) throw bad(409, "KILL_SWITCH_ACTIVE", "ابتدا توقف اضطراری را لغو کنید.");
       try { await getMarkets(); await getBalances(); } catch (e) { throw bad(502, "EXCHANGE_UNREACHABLE", "اتصال به والکس/حساب برقرار نیست؛ حالت واقعی فعال نشد: " + errMsg(e)); }
     }
-    await patchCtl((c) => { c.mode = mode; c.running = mode === "suggest"; c.liveConfirmedAt = mode === "live" ? iso(now()) : null; });
+    await patchCtl((c) => { c.mode = mode; c.running = mode === "suggest"; c.liveConfirmedAt = mode !== "suggest" ? iso(now()) : null; });
     await addEvent("mode_changed", `حالت از «${ctl.mode}» به «${mode}» تغییر کرد.`, { from: ctl.mode, to: mode });
     return buildStatus();
   }
   async function startEngine() {
     limit("ctl", 20); const ctl = await getCtl();
     if (ctl.killed) throw bad(409, "KILL_SWITCH_ACTIVE", "توقف اضطراری فعال است؛ ابتدا آن را لغو کنید.");
-    if (ctl.mode === "live") { const g = liveGate(ctl); if (!g.serverUnlocked || !g.confirmed) throw bad(403, "LIVE_NOT_CONFIRMED", "حالت واقعی باید دوباره با تأیید صریح فعال شود."); }
+    if (ctl.mode === "live" || ctl.mode === "btc") { const g = liveGate(ctl); if (!g.serverUnlocked || !g.confirmed) throw bad(403, "LIVE_NOT_CONFIRMED", "حالت واقعی باید دوباره با تأیید صریح فعال شود."); }
     await patchCtl((c) => { c.running = true; c.startedAt = iso(now()); }); await addEvent("start", `موتور در حالت «${ctl.mode}» شروع شد.`);
     return buildStatus();
   }
@@ -666,5 +737,5 @@ export function createTrading(deps) {
     return { coinId, timeframe: tf, requestedDays: days, dataSource: "والکس udf/history (کندل ۱ساعته)", disclaimer: "نتیجه‌ی تاریخی است و سودآوری آینده را تضمین نمی‌کند.", ...r };
   }
 
-  return { handle, tick, LIVE_CONFIRM_PHRASE };
+  return { handle, tick, btcTick, LIVE_CONFIRM_PHRASE };
 }

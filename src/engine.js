@@ -33,6 +33,8 @@ export const DEFAULT_SETTINGS = {
   minScore: 70,
   autoBuy: true,
   autoSell: true,
+  btcStepIrt: 5000,               // حالت «بیتکوین»: گام قیمت (تومان) بین دو بررسی پشت‌سرهم
+  btcMaxOrdersPerDay: 1500,       // حالت «بیتکوین»: سقف سفارش در روز؛ رسیدن به آن موتور را متوقف می‌کند
   sellExternal: false,            // true: سیگنال فروش، موجودی کیف پول (نه فقط موقعیت‌های خودِ موتور) را هم می‌فروشد؛ همان رفتار «حالت پیشنهاد»
   feePct: 0.35,                   // فرض کارمزد؛ مقدار واقعی را از پنل والکس چک کنید
   slippagePct: 0.1,
@@ -48,7 +50,7 @@ const NUM_RULES = {
   analysisIntervalSec: [60, 86400, true], monitorIntervalSec: [10, 600, true], maxOpenTrades: [1, 10, true],
   capitalIrt: [100_000, 1e12], maxOrderIrt: [50_000, 1e11], maxTotalExposureIrt: [50_000, 1e12],
   stopAtrMult: [0.5, 10], takeProfitAtrMult: [0.5, 20], trailingAtrMult: [0.5, 10], maxHoldHours: [1, 720],
-  maxDailyLossIrt: [1000, 1e12], maxDrawdownPct: [0.5, 50], minRR: [0.5, 10], minScore: [0, 100],
+  maxDailyLossIrt: [1000, 1e12], btcStepIrt: [100, 1e9], btcMaxOrdersPerDay: [10, 50000], maxDrawdownPct: [0.5, 50], minRR: [0.5, 10], minScore: [0, 100],
   feePct: [0, 2], slippagePct: [0, 2], priceStaleSec: [15, 600, true],
 };
 const PARAM_RULES = {
