@@ -267,7 +267,7 @@ export function createTrading(deps) {
     const { settings: s, ctl, trades, state, mk, t } = ctx; const tfMs = TF_MS[s.timeframe];
     const signals = await load(K.signals, []); let changed = false; state.analysis = state.analysis || {};
     let balances = null;
-    if (ctl.mode === "suggest" && hasKey()) { try { balances = await getBalances(); } catch (_) { /* پیشنهاد بدون موجودی هم کار می‌کند */ } }
+    if (hasKey() && (ctl.mode === "suggest" || s.sellExternal)) { try { balances = await getBalances(); } catch (_) { /* پیشنهاد بدون موجودی هم کار می‌کند */ } }
     for (const coinId of s.coins) {
       const info = marketInfo(mk, coinId); let ohlc;
       try { ohlc = await fetchOhlc(coinId, s.timeframe, s.timeframe === "4h" ? 40 : 14); }
@@ -293,6 +293,32 @@ export function createTrading(deps) {
     if (changed) await save(K.signals, signals.slice(-CAP.signals));
   }
 
+  // فروش موجودی کیف پول (موقعیت مدیریت‌شده نیست) — فقط وقتی sellExternal=true؛ همان مقداری که «حالت پیشنهاد» می‌گوید (کل موجودی قابل‌فروش).
+  // از همان دروازه‌ی ریسک «خروج»، تأیید پر‌شدن سفارش و توقف در نتیجه‌ی نامشخص استفاده می‌کند.
+  async function sellWallet(sg, ctx) {
+    const { mk, settings: s, ctl } = ctx; const coinId = sg.coinId; const info = marketInfo(mk, coinId);
+    const block = async (failures) => { sg.status = "blocked"; sg.statusNote = failures.map((f) => f.message).join(" | "); await addEvent("risk_block", `${sg.symbol}: ${sg.statusNote}`); };
+    if (!info) return block([{ code: "NO_PRICE", message: "قیمت بازار در دسترس نیست." }]);
+    let avail = 0;
+    try { const w = (await getBalances()).find((x) => x.cur === coinId); avail = w ? w.available : 0; }
+    catch (e) { return block([{ code: "NO_ACCOUNT", message: "دریافت موجودی ناموفق: " + errMsg(e) }]); }
+    const sellQty = floorQty(avail, info.step); const qStr = decimalStr(sellQty, stepDp(info)); const px0 = info.bid * (1 - slip(s)); const gate = liveGate(ctl);
+    const risk = evaluateRisk({ kind: "exit", mode: "live", settings: s, coinId, liveUnlocked: gate.serverUnlocked, keyConfigured: hasKey(),
+      killed: ctl.killed, running: ctl.running, price: { value: info.price, stale: info.stale, ageSec: info.ageSec },
+      order: { qty: qStr, qtyStr: qStr, estimateIrt: sellQty * px0, step: info.step, minQty: info.minQty, minNotional: info.minNotional }, balance: { availableCoin: avail }, duplicate: {} });
+    if (!risk.ok) return block(risk.failures);
+    const clientId = "ax" + hashId(sg.id + "|wallet-exit"); let res;
+    try { res = await placeLiveOrder({ coinId, side: "sell", amount: qStr, id: clientId, isExit: true }); }
+    catch (e) {
+      if (liveError(e) === "unknown") { sg.status = "needs_review"; sg.statusNote = "نتیجه‌ی ارسال سفارش فروش نامشخص است؛ در والکس بررسی کنید."; await pauseForReview(ctx, `سفارش فروش ${coinId.toUpperCase()} (موجودی کیف پول) نتیجه‌ی نامشخص دارد.`); return; }
+      return block([{ code: e.code || "ORDER_FAILED", message: errMsg(e) }]);
+    }
+    const f = res.fill;
+    if (!res.verified || !f || f.active || !(f.matched > 0)) { sg.status = "needs_review"; sg.statusNote = "اجرای سفارش فروش تأیید نشد؛ بررسی دستی لازم است."; await pauseForReview(ctx, `اجرای فروش ${coinId.toUpperCase()} (موجودی کیف پول) تأیید نشد.`); return; }
+    sg.status = "executed"; sg.statusNote = `فروش موجودی کیف پول انجام شد (${f.matched} ${coinId.toUpperCase()}).`;
+    await addEvent("wallet_sell", `${sg.symbol}: ${f.matched} واحد از موجودی کیف پول با سیگنال خروج فروخته شد.`);
+  }
+
   async function actOnSignal(sg, a, ctx) {
     const { settings: s, ctl, trades } = ctx;
     if (ctl.mode === "suggest") { sg.status = "suggested"; sg.statusNote = "حالت تحلیل و پیشنهاد؛ هیچ سفارشی ارسال نمی‌شود. تصمیم نهایی با شماست."; return; }
@@ -305,8 +331,9 @@ export function createTrading(deps) {
       else { sg.status = "blocked"; sg.statusNote = r.failures.map((f) => f.message).join(" | "); await addEvent("risk_block", `${sg.symbol}: ${sg.statusNote}`); }
     } else {
       const tr = trades.find((x) => x.mode === ctl.mode && x.coinId === sg.coinId && x.status === "open" && x.kind === "strategy");
-      if (!tr) { sg.status = "skipped"; sg.statusNote = "موقعیت باز مدیریت‌شده‌ای برای فروش وجود ندارد (فقط پیشنهاد)."; return; }
       if (!s.autoSell) { sg.status = "skipped"; sg.statusNote = "فروش خودکار غیرفعال است."; return; }
+      if (!tr && s.sellExternal) { await sellWallet(sg, ctx); return; }
+      if (!tr) { sg.status = "skipped"; sg.statusNote = "موقعیت باز مدیریت‌شده‌ای برای فروش وجود ندارد (فقط پیشنهاد)."; return; }
       const r = await closePosition(tr, "signal", ctx);
       if (r.ok) { sg.status = "executed"; sg.tradeId = tr.id; sg.statusNote = "موقعیت به‌دلیل سیگنال خروج بسته شد."; }
       else { sg.status = "blocked"; sg.statusNote = (r.failures || []).map((f) => f.message).join(" | "); }

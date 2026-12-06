@@ -33,6 +33,7 @@ export const DEFAULT_SETTINGS = {
   minScore: 70,
   autoBuy: true,
   autoSell: true,
+  sellExternal: false,            // true: سیگنال فروش، موجودی کیف پول (نه فقط موقعیت‌های خودِ موتور) را هم می‌فروشد؛ همان رفتار «حالت پیشنهاد»
   feePct: 0.35,                   // فرض کارمزد؛ مقدار واقعی را از پنل والکس چک کنید
   slippagePct: 0.1,
   priceStaleSec: 90,
@@ -54,7 +55,7 @@ const PARAM_RULES = {
   emaFast: [2, 200, true], emaSlow: [5, 400, true], rsiPeriod: [2, 50, true], rsiBuyMin: [10, 90], rsiBuyMax: [10, 95],
   rsiExit: [50, 99], atrPeriod: [2, 50, true], volPeriod: [2, 100, true], volMin: [0, 5], crossLookback: [1, 10, true],
 };
-const BOOL_KEYS = ["trailingStop", "autoBuy", "autoSell"];
+const BOOL_KEYS = ["trailingStop", "autoBuy", "autoSell", "sellExternal"];
 
 export function validateSettings(input, { current = DEFAULT_SETTINGS, allowedCoins = [], envCapIrt = null } = {}) {
   const errors = [];
