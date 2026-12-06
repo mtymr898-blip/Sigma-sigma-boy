@@ -3491,8 +3491,11 @@ async function dmxAiApply(c){
   if(c.mode==='tip'){await Api.aiCall('POST','/mode',{mode:'suggest'});return{}}
   const st=await Api.aiGet('/status');
   if(!st.live||!st.live.serverUnlocked){dmToast('معامله‌ی خودکار روی سرور قفل است؛ فقط حالت پیشنهاد فعال شد.');await Api.aiCall('POST','/mode',{mode:'suggest'}).catch(()=>{});return{revert:1}}
-  const g=await Api.aiGet('/settings'),cur=(g&&g.settings)||g||{};
-  await Api.aiCall('PUT','/settings',Object.assign({},cur,{capitalIrt:c.amount,maxDrawdownPct:c.stop,autoBuy:true,autoSell:true}));
+  const g=await Api.aiGet('/settings'),cur=(g&&g.settings)||g||{},allowed=(g&&g.allowedCoins)||[];
+  const amt=Math.round(Number(c.amount)||0),patch={capitalIrt:Math.max(100000,amt),maxOrderIrt:Math.max(50000,amt),maxTotalExposureIrt:Math.max(50000,amt),maxDrawdownPct:Math.min(50,Math.max(0.5,Number(c.stop)||cur.maxDrawdownPct||10)),autoBuy:true,autoSell:true};
+  if('sellExternal' in cur)patch.sellExternal=true;
+  if(!c.all){const l=Object.keys(c.lim||{}).filter(k=>c.lim[k]>0).map(k=>String(k).toLowerCase()).filter(k=>allowed.includes(k));if(l.length)patch.coins=l}
+  await Api.aiCall('PUT','/settings',Object.assign({},cur,patch));
   if(st.mode!=='live'&&!(await dmxLiveConfirm(st.live.confirmPhrase))){await Api.aiCall('POST','/mode',{mode:'suggest'}).catch(()=>{});return{revert:1}}
   if(!st.running)await Api.aiCall('POST','/start',{});
   return{}}
