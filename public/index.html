@@ -1177,7 +1177,7 @@ h1{font-size:25px;font-weight:700;margin:0 0 8px;text-align:center;line-height:1
 .dmx-r{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid rgba(140,180,255,.1);font-size:13.5px}.dmx-r b{direction:ltr;unicode-bidi:isolate;font-weight:600}
 .dmx-f{display:flex;flex-direction:column;gap:6px;margin:10px 0;font-size:13px}.dmx-f input{height:44px;border-radius:12px;border:1px solid rgba(140,180,255,.25);background:rgba(255,255,255,.05);color:#fff;padding:0 12px;font:inherit;direction:ltr;text-align:left}
 .dmx-b{display:flex;gap:8px;margin-top:14px}.dmx-b button,.dmx-lk{flex:1;height:46px;border-radius:13px;border:0;font:inherit;font-weight:700;cursor:pointer;background:linear-gradient(135deg,var(--st-a,#5fe0ff),var(--st-b,#1f6bff));color:#fff;display:flex;align-items:center;justify-content:center;text-decoration:none}
-.dmx-b button.g{background:rgba(255,255,255,.08);color:#dbe6ff}.dmx-b button.d{background:linear-gradient(135deg,#ff6b81,#d23f50)}.dmx-b button:disabled{opacity:.5}
+.dmx-b button.g{background:rgba(255,255,255,.1)!important;color:#dbe6ff!important;border:1px solid rgba(140,180,255,.35)!important}.dmx-b button.d{background:linear-gradient(135deg,#ff6b81,#d23f50)}.dmx-b button:disabled{opacity:.5}
 .dmx-seg{display:flex;gap:6px}.dmx-seg button{flex:1;height:40px;border-radius:11px;border:1px solid rgba(140,180,255,.25);background:transparent;color:#cfe0ff;font:inherit;cursor:pointer}.dmx-seg button.on{background:rgba(95,224,255,.14);border-color:var(--st-a,#5fe0ff);color:#fff}
 .dmx-er{color:#ff8a9b!important;font-size:12.5px;min-height:18px}.dmx-ck{display:flex;gap:8px;align-items:flex-start;font-size:13px;margin-top:10px;color:#cfe0ff}.dmx-eng{margin:12px 0;padding:12px;border-radius:14px;background:rgba(255,255,255,.05)}.dmx-eng p{margin:0 0 4px;font-size:13px;color:#cfe0ff}</style>
 <script>window.__API_BASE__=window.__API_BASE__||"";window.__SUPPORT__=window.__SUPPORT__||{telegram:"",email:""};</script>
@@ -3476,7 +3476,7 @@ function dmxPreview(s,pv){
  s.q('#dCk').onchange=e=>{ok=e.target.checked;s.q('#dGo').disabled=!ok||sending};
  s.q('#dGo').onclick=async()=>{if(!ok||sending)return;sending=true;s.q('#dGo').disabled=true;s.q('#dGo').textContent='در حال ارسال…';
   try{const r=await Api.submit(pv.order,pv.clientOrderId,pv.confirmToken);s.q('#dBd').innerHTML='<p>'+esc(r.message||'سفارش ثبت شد.')+'</p>'+(r.order?dmxRow('شناسه سفارش',esc(String(r.order.id)))+dmxRow('وضعیت (از صرافی)',esc(String(r.order.status))):'')}
-  catch(x){s.q('#dBd').innerHTML='<p style="color:#ff8a9b">'+esc(x.message||'سفارش ثبت نشد.')+'</p>'}
+  catch(x){const m=String(x.message||''),perm=/unauthor|forbidden|permission|not allowed/i.test(m);s.q('#dBd').innerHTML='<p style="color:#ff8a9b">'+esc(perm?'والکس اجازهٔ ثبت سفارش را نداد (unauthorized). مجوز «معامله/سفارش» کلید API را در والکس بررسی کن.':(m||'سفارش ثبت نشد.'))+'</p>'}
   s.q('#dBt').innerHTML='<button class="g" data-x>بستن</button>'}}
 
 /* ---------- AI: server engine (modes suggest/live, start/stop, emergency stop) ---------- */
