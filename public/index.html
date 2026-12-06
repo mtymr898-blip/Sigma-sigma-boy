@@ -3120,8 +3120,8 @@ function aiMount(pg){
   const row=(l,v,c)=>'<div class="'+(c||'')+'">'+l+'<b>'+v+'</b></div>';
   const card=(x,i)=>{const b=x.side==='buy';
    return'<article class="ai-sg '+x.side+'" style="--i:'+i+'"><div class="ai-sh">'+icH(x)+'<div>'+esc(x.fa)+'<small>'+esc(x.sym)+'</small></div><span class="ai-bdg">'+(b?'پیشنهاد خرید':'پیشنهاد فروش')+'</span></div><p class="ai-sy">'+x.why+'</p>'+
-   '<div class="ai-sc">'+row(b?'قیمت ورود':'قیمت فعلی',fP(x.entry))+(b?row('هدف +'+mkNum(x.tp,{maximumFractionDigits:0})+'٪',fP(x.entry*(1+x.tp/100)),'g')+row('حد ضرر',fP(x.entry*(1-x.sl/100)),'r'):row('ریزش احتمالی','−'+mkNum(x.tp,{maximumFractionDigits:0})+'٪','r')+row('زمان مناسب','الان'))+'</div>'+
-   '<div class="ai-wn">⏱ زمان مناسب: '+x.when+'</div><div class="ai-cb">اطمینان<span><i data-u="'+x.conf+'"></i></span><b>'+pc(x.conf)+'</b></div></article>'};
+   '<div class="ai-sc">'+row(b?'قیمت ورود':'قیمت فعلی',fP(x.entry))+(b?row('حد سود +'+mkNum(x.tp,{maximumFractionDigits:0})+'٪',fP(x.entry*(1+x.tp/100)),'g')+row('حد ضرر',fP(x.entry*(1-x.sl/100)),'r'):row('نوع سیگنال','خروج','r')+row('زمان سیگنال',x.when==='الان'?'الان':'ثبت‌شده'))+'</div>'+
+   '<div class="ai-wn">⏱ زمان سیگنال: '+x.when+'</div><div class="ai-cb">امتیاز قوانین<span><i data-u="'+x.conf+'"></i></span><b>'+pc(x.conf)+'</b></div></article>'};
   const load=async()=>{
    rf.classList.add('sp');bx.innerHTML=SK;let L=null;try{L=await sigs()}catch(e){}
    if(!el.isConnected)return;rf.classList.remove('sp');
@@ -3137,10 +3137,10 @@ function aiMount(pg){
   const sh=ov2.firstChild,au=cfg.mode!=='tip',rw=(i,l,v)=>'<div class="ai-rw" style="--i:'+i+'"><div class="ai-rt"><span>'+l+'<br><b style="color:#fff;font-size:14px">'+v+'</b></span><button type="button" class="ai-ed" data-e="'+i+'">'+PN+'ویرایش</button></div></div>';
   sh.innerHTML='<h4>تنظیمات هوش مصنوعی</h4><div class="ai-sw" data-m="'+(au?'a':'t')+'"><i></i><button type="button" data-k="auto" class="'+(au?'on':'')+'">🤖 معامله‌ی خودکار</button><button type="button" data-k="tip" class="'+(au?'':'on')+'">💡 فقط پیشنهاد</button></div>'+
    (au?rw(0,'مبلغ معامله',fT(cfg.amount))+rw(1,'دارایی‌ها',cfg.all?'همه':mkNum(Object.keys(cfg.lim).filter(k=>cfg.lim[k]>0).length)+' مورد')+rw(2,'حد ضرر',pc(cfg.stop)):'<p class="ai-hn">در این حالت فقط پیشنهاد می‌دم و خودم معامله‌ای انجام نمی‌دم.</p>')+
-   (au?dmxEngHtml():'')+'<button type="button" class="ai-go" style="margin-top:16px" id="aiX"><span>بستن</span></button>';
+   '<button type="button" class="ai-ed" data-btc="1" style="width:100%;margin-top:12px">🛡️ حالت بیتکوین (نگهبان)</button>'+(au?dmxEngHtml():'')+'<button type="button" class="ai-go" style="margin-top:16px" id="aiX"><span>بستن</span></button>';
   sh.onclick=e=>{
    const m=e.target.closest('[data-k]'),ed=e.target.closest('[data-e]');
-   if(dmxEngClick(e))return;if(e.target.closest('#aiX'))return shut2();
+   if(e.target.closest('[data-btc]')){shut2();dmxBtc();return}if(dmxEngClick(e))return;if(e.target.closest('#aiX'))return shut2();
    if(ed){shut2();home0=1;return nav(+ed.dataset.e,{solo:1})}
    if(!m||(m.dataset.k==='tip')===!au)return;
    if(m.dataset.k==='tip'){D.mode='tip';save();shut2();return home()}
@@ -3480,12 +3480,12 @@ function dmxPreview(s,pv){
   s.q('#dBt').innerHTML='<button class="g" data-x>بستن</button>'}}
 
 /* ---------- AI: server engine (modes suggest/live, start/stop, emergency stop) ---------- */
-function dmxLiveConfirm(phrase){
+function dmxLiveConfirm(phrase,mode){
  return new Promise(res=>{let done=0;const fin=v=>{if(!done){done=1;res(v)}};
-  const s=dmxSheet('<h3>فعال‌سازی معامله‌ی واقعی</h3><p style="color:#ff8a9b">با فعال‌سازی، موتور می‌تواند با پول واقعی حساب والکس تو سفارش بازار ثبت کند.</p><p>سقف هر سفارش، مجموع موقعیت‌ها، زیان روزانه و افت سرمایه سمت سرور اعمال می‌شود. حد سود/ضرر نرم‌افزاری است و اگر سرور خاموش یا قطع باشد اجرا نمی‌شود. هیچ سودی تضمین نیست.</p><div class="dmx-f"><label>برای تأیید دقیقاً تایپ کن: <b>'+esc(phrase||'')+'</b></label><input id="lP" dir="ltr" autocomplete="off"></div><label class="dmx-ck"><input type="checkbox" id="lC"><span>ریسک‌ها را متوجه شده‌ام و مسئولیت آن با خودم است.</span></label><p class="dmx-er" id="lE"></p><div class="dmx-b"><button class="g" data-x>انصراف</button><button class="d" data-ok>فعال‌سازی</button></div>');
+  const s=dmxSheet('<h3>'+(mode==='btc'?'فعال‌سازی نگهبان بیتکوین':'فعال‌سازی معامله‌ی واقعی')+'</h3><p style="color:#ff8a9b">با فعال‌سازی، موتور می‌تواند با پول واقعی حساب والکس تو سفارش بازار ثبت کند.</p><p>سقف هر سفارش، مجموع موقعیت‌ها، زیان روزانه و افت سرمایه سمت سرور اعمال می‌شود. حد سود/ضرر نرم‌افزاری است و اگر سرور خاموش یا قطع باشد اجرا نمی‌شود. هیچ سودی تضمین نیست.</p><div class="dmx-f"><label>برای تأیید دقیقاً تایپ کن: <b>'+esc(phrase||'')+'</b></label><input id="lP" dir="ltr" autocomplete="off"></div><label class="dmx-ck"><input type="checkbox" id="lC"><span>ریسک‌ها را متوجه شده‌ام و مسئولیت آن با خودم است.</span></label><p class="dmx-er" id="lE"></p><div class="dmx-b"><button class="g" data-x>انصراف</button><button class="d" data-ok>فعال‌سازی</button></div>');
   const x=()=>{s.close();fin(false)};s.ov.addEventListener('click',e=>{if(e.target===s.ov)fin(false)});
   s.sh.addEventListener('click',async e=>{if(e.target.closest('[data-x]'))return x();
-   if(e.target.closest('[data-ok]')){try{await Api.aiCall('POST','/mode',{mode:'live',confirm:s.q('#lP').value.trim(),ack:s.q('#lC').checked});s.close();fin(true)}catch(er){s.q('#lE').textContent=er.message||'فعال نشد.'}}})})}
+   if(e.target.closest('[data-ok]')){try{await Api.aiCall('POST','/mode',{mode:mode||'live',confirm:s.q('#lP').value.trim(),ack:s.q('#lC').checked});s.close();fin(true)}catch(er){s.q('#lE').textContent=er.message||'فعال نشد.'}}})})}
 async function dmxAiApply(c){
  try{
   if(c.mode==='tip'){await Api.aiCall('POST','/mode',{mode:'suggest'});return{}}
@@ -3504,18 +3504,64 @@ const dmxEngHtml=()=>'<div class="dmx-eng" id="dmxEng"><p>در حال دریاف
 async function dmxEngLoad(){
  const el=document.getElementById('dmxEng');if(!el)return;
  try{const s=await Api.aiGet('/status');if(!document.getElementById('dmxEng'))return;
-  const md=s.mode==='live'?'معامله‌ی واقعی':'تحلیل و پیشنهاد',run=s.killed?'توقف اضطراری فعال':s.running?'در حال اجرا':'متوقف';
+  const md=s.mode==='live'?'معامله‌ی واقعی':s.mode==='btc'?'نگهبان بیتکوین':'تحلیل و پیشنهاد',run=s.killed?'توقف اضطراری فعال':s.running?'در حال اجرا':'متوقف';
   el.innerHTML='<p><b>حالت:</b> '+md+' · <b>'+run+'</b>'+(s.counts?' · '+mkNum(s.counts.open||0)+' موقعیت باز':'')+'</p><div class="dmx-b">'+
-   (s.killed?'<button data-eg="clear">لغو توقف اضطراری</button>':(s.running?'<button class="g" data-eg="stop">توقف</button>':'<button data-eg="start">شروع</button>')+'<button class="d" data-eg="kill">توقف اضطراری</button>')+'</div>'}
+   '<button class="g" data-eg="log">گزارش تصمیم‌ها</button>'+(s.killed?'<button data-eg="clear">لغو توقف اضطراری</button>':(s.running?'<button class="g" data-eg="stop">توقف</button>':'<button data-eg="start">شروع</button>')+'<button class="d" data-eg="kill">توقف اضطراری</button>')+'</div>'}
  catch(e){el.innerHTML='<p>'+esc(e.message||'وضعیت موتور دریافت نشد.')+'</p>'}}
 function dmxEngClick(e){
- const b=e.target.closest('[data-eg]');if(!b)return false;const k=b.dataset.eg;b.disabled=true;
+ const b=e.target.closest('[data-eg]');if(!b)return false;const k=b.dataset.eg;if(k==='log'){dmxLog();return true}b.disabled=true;
  (async()=>{try{
   if(k==='start')await Api.aiCall('POST','/start',{});
   else if(k==='stop')await Api.aiCall('POST','/stop',{});
   else if(k==='kill'){if(!confirm('همه‌ی معاملات خودکار فوراً متوقف شوند؟')){b.disabled=false;return}await Api.aiCall('POST','/emergency-stop',{reason:'توقف اضطراری از برنامه'})}
   else if(k==='clear')await Api.aiCall('POST','/emergency-stop/clear',{confirm:true});
  }catch(x){dmToast(x.message||'انجام نشد.')}dmxEngLoad()})();return true}
+const DMX_EV={start:'شروع موتور',stop:'توقف موتور',pause:'مکث موتور',mode_changed:'تغییر حالت',settings_changed:'تغییر تنظیمات',risk_block:'رد شد (دروازه‌ی ریسک)',risk_halt:'توقف به‌دلیل ریسک',wallet_sell:'فروش موجودی کیف پول',kill_switch:'توقف اضطراری',kill_cleared:'لغو توقف اضطراری',needs_review:'نیازمند بررسی',engine_error:'خطای موتور',trade_resolved:'نتیجه‌ی معامله',trade_updated:'به‌روزرسانی معامله',manual_open:'ورود دستی',manual_close:'خروج دستی',restart_pause:'توقف پس از ری‌استارت',dca_changed:'تنظیم خرید دوره‌ای'};
+const DMX_ST={executed:'اجرا شد',blocked:'مسدود شد',skipped:'اجرا نشد',suggested:'فقط پیشنهاد',needs_review:'نیازمند بررسی',pending:'در انتظار'};
+async function dmxLog(){
+ const s=dmxSheet('<h3>گزارش تصمیم‌ها</h3><p>هر سیگنال و هر رویداد موتور با دلیل واقعی‌اش؛ چیزی ساخته یا حدس زده نمی‌شود.</p><div id="dmxL"><p>در حال دریافت…</p></div><div class="dmx-b"><button class="g" data-x>بستن</button></div>');
+ s.sh.addEventListener('click',e=>{if(e.target.closest('[data-x]'))s.close()});
+ const tm=t=>{const d=new Date(t);return isNaN(d)?'':d.toLocaleString('fa-IR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})};
+ try{
+  const [ev,sg]=await Promise.all([Api.aiGet('/events'),Api.aiGet('/signals?limit=30')]);
+  const S=(sg.items||[]).slice(0,15).map(x=>dmxRow(esc(symClean(x.symbol))+' · '+(x.signal==='sell'?'فروش':x.signal==='buy'?'خرید':esc(String(x.signal||'')))+' · '+esc(DMX_ST[x.status]||String(x.status||'')),esc(tm(x.at)))+(x.statusNote?'<p style="margin:0 0 6px">'+esc(x.statusNote)+'</p>':'')).join('');
+  const E=(ev.items||[]).slice(0,40).map(x=>dmxRow(esc(DMX_EV[x.type]||String(x.type||'')),esc(tm(x.t)))+(x.detail?'<p style="margin:0 0 6px">'+esc(x.detail)+'</p>':'')).join('');
+  s.q('#dmxL').innerHTML='<h4>سیگنال‌ها و نتیجه‌ی هرکدام</h4>'+(S||'<p>هنوز سیگنالی ثبت نشده است.</p>')+'<h4>رویدادهای موتور</h4>'+(E||'<p>هنوز رویدادی ثبت نشده است.</p>')}
+ catch(e){const q=s.q('#dmxL');if(q)q.innerHTML='<p style="color:#ff8a9b">'+esc(e.message||'دریافت نشد.')+'</p>'}}
+async function dmxBtc(){
+ const fT2=n=>mkNum(Number(n)||0,{maximumFractionDigits:0})+' تومان';
+ const s=dmxSheet('<h3>🛡️ نگهبان بیتکوین</h3><p>هر ثانیه قیمت بیتکوین را می‌خوانم. اگر نسبت به بررسی قبلی <b>به‌اندازه‌ی گام یا بیشتر افت</b> کند، <b>کل بیتکوینت</b> را می‌فروشم؛ اگر <b>به‌اندازه‌ی گام یا بیشتر رشد</b> کند، با <b>کل تومان در دسترس</b> (حداکثر سقف سفارش سرور) بیتکوین می‌خرم.</p><p style="color:#ffc861">هشدار: هیچ سودی تضمین نیست. هر خرید و فروش کارمزد و اختلاف قیمت خرید/فروش دارد و گام کوچک یعنی معاملات بسیار زیاد؛ ممکن است این هزینه‌ها از سود بیشتر شوند. حد ضرر دقیقاً «گام» نیست، چون سفارش بازار با قیمت لحظه‌ی اجرا پر می‌شود.</p><div id="bV"><p>در حال دریافت…</p></div><div class="dmx-b" id="bB"></div><p class="dmx-er" id="bE"></p>');
+ const er=m=>{const e=s.q('#bE');if(e)e.textContent=m||''};let st=null,rp=null,busy=false;
+ const tm=t=>{const d=new Date(t);return isNaN(d)?'':d.toLocaleString('fa-IR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})};
+ const paint=async()=>{
+  if(!s.ov.isConnected)return;
+  try{[st,rp]=await Promise.all([Api.aiGet('/status'),Api.aiGet('/btc')])}catch(e){er(e.message||'دریافت وضعیت ناموفق بود.');if(s.ov.isConnected)setTimeout(paint,5000);return}
+  const on=rp.active&&rp.running&&!rp.killed,state=rp.killed?'توقف اضطراری فعال':rp.active?(rp.running?'فعال و در حال اجرا':'متوقف'):'غیرفعال';
+  const T=(rp.trades||[]).slice(0,10).map(t=>dmxRow((t.side==='sell'?'فروش ':'خرید ')+mkNum(t.qty,{maximumFractionDigits:8})+' BTC',esc(tm(t.t)))+'<p style="margin:0 0 6px">قیمت '+fT2(t.price)+' · مبلغ '+fT2(t.valueIrt)+(t.pnlIrt!=null?' · سود/زیان '+(t.pnlIrt>=0?'+':'−')+fT2(Math.abs(t.pnlIrt)):'')+'</p>').join('');
+  const inp=!rp.active?'<div class="dmx-f"><label>گام قیمت (تومان)</label><input id="bS" inputmode="numeric" value="'+rp.stepIrt+'"></div><div class="dmx-f"><label>سقف سفارش در روز</label><input id="bM" inputmode="numeric" value="'+rp.maxOrdersPerDay+'"></div>':'';
+  const keep=[s.q('#bS')&&s.q('#bS').value,s.q('#bM')&&s.q('#bM').value];
+  s.q('#bV').innerHTML=dmxRow('وضعیت',state)+dmxRow('قیمت فعلی (میانگین خرید/فروش)',rp.last?fT2(rp.last.price):'—')+dmxRow('گام قیمت',fT2(rp.stepIrt))+dmxRow('سفارش‌های امروز',mkNum(rp.ordersToday)+' از '+mkNum(rp.maxOrdersPerDay))+dmxRow('سود/زیان امروز (بدون کارمزد)',(rp.pnlTodayIrt>=0?'+':'−')+fT2(Math.abs(rp.pnlTodayIrt)))+dmxRow('سقف سفارش سرور',rp.serverCapIrt?fT2(rp.serverCapIrt):'—')+dmxRow('توقف خودکار در زیان روزانه',fT2(rp.maxDailyLossIrt))+(rp.lastError?'<p style="color:#ff8a9b">آخرین خطا: '+esc(rp.lastError.message)+'</p>':'')+inp+(T?'<h4>آخرین معاملات</h4>'+T:'<p>هنوز معامله‌ای ثبت نشده است.</p>');
+  if(keep[0]!=null&&s.q('#bS'))s.q('#bS').value=keep[0];if(keep[1]!=null&&s.q('#bM'))s.q('#bM').value=keep[1];
+  s.q('#bB').innerHTML='<button class="g" data-b="x">بستن</button>'+(rp.active?(on?'<button data-b="stop">توقف</button>':(rp.killed?'':'<button data-b="start">شروع</button>'))+'<button class="d" data-b="kill">توقف اضطراری</button>':'<button data-b="on">فعال‌سازی</button>');
+  if(s.ov.isConnected)setTimeout(paint,3000)};
+ s.sh.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-b]');if(!b||busy)return;const k=b.dataset.b;if(k==='x')return s.close();busy=true;b.disabled=true;er('');
+  try{
+   if(k==='stop')await Api.aiCall('POST','/stop',{});
+   else if(k==='start')await Api.aiCall('POST','/start',{});
+   else if(k==='kill'){if(confirm('همه‌ی معاملات خودکار فوراً متوقف شوند؟'))await Api.aiCall('POST','/emergency-stop',{reason:'توقف اضطراری از برنامه'})}
+   else if(k==='on'){
+    if(!st||!st.live||!st.live.serverUnlocked)throw new Error('معامله‌ی واقعی روی سرور قفل است.');
+    const step=Math.round(Number(nd(s.q('#bS').value))),mx=Math.round(Number(nd(s.q('#bM').value)));
+    if(!(step>=100))throw new Error('گام قیمت حداقل ۱۰۰ تومان است.');if(!(mx>=10))throw new Error('سقف سفارش روزانه حداقل ۱۰ است.');
+    const g=await Api.aiGet('/settings'),cur=(g&&g.settings)||g||{};
+    await Api.aiCall('PUT','/settings',Object.assign({},cur,{btcStepIrt:step,btcMaxOrdersPerDay:mx}));
+    if(st.mode!=='btc'&&!(await dmxLiveConfirm(st.live.confirmPhrase,'btc')))throw new Error('فعال‌سازی لغو شد.');
+    await Api.aiCall('POST','/start',{});
+   }
+  }catch(x){er(x.message||'انجام نشد.')}
+  busy=false;paint()});
+ paint()}
 async function dmxLoadTr(){
  const r=await Api.aiGet('/trades?limit=200');
  window.__dmxTr=(r.items||[]).map(t=>({sym:symClean(t.symbol),side:t.side||'buy',amt:t.entry?(Number(t.entry.price)||0)*(Number(t.entry.qty)||0):0,
