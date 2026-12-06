@@ -2948,7 +2948,7 @@ function aiMount(pg){
  async function loadP(){
   perr='';
   try{
-   const [bal,rows]=await Promise.all([pfFetch(15000),MK_DEMO?Promise.resolve(mkSample().map(mkRowFrom)):mkFetchJSON(MK_API+'/v1/markets').then(mkParse)]);
+   const [bal,rows]=await Promise.all([pfFetch(15000),MK_DEMO?Promise.resolve(mkSample().map(mkRowFrom)):mkLive()]);
    const by=new Map(rows.map(r=>[r.base,r])),items=[];let tot=0;
    for(const k in bal){const b=bal[k]||{},sym=String(b.asset||k).toUpperCase(),q=Number(b.value);if(!(q>0))continue;const r=by.get(sym),pr=sym==='TMN'?1:r?r.price:0;if(!pr)continue;const w=q*pr;if(w<1)continue;
     items.push({sym,fa:String(b.faName||MK_FA[sym]||(sym==='TMN'?'تومان':sym)),q,w,icon:String(b.asset_svg_icon||b.asset_png_icon||(r&&r.icon)||'')});tot+=w}
