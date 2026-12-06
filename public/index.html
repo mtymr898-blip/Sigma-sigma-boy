@@ -3492,7 +3492,7 @@ async function dmxAiApply(c){
   const st=await Api.aiGet('/status');
   if(!st.live||!st.live.serverUnlocked){dmToast('معامله‌ی خودکار روی سرور قفل است؛ فقط حالت پیشنهاد فعال شد.');await Api.aiCall('POST','/mode',{mode:'suggest'}).catch(()=>{});return{revert:1}}
   const g=await Api.aiGet('/settings'),cur=(g&&g.settings)||g||{};
-  await Api.aiCall('PUT','/settings',Object.assign({},cur,{capitalIrt:c.amount,maxDrawdownPct:c.stop}));
+  await Api.aiCall('PUT','/settings',Object.assign({},cur,{capitalIrt:c.amount,maxDrawdownPct:c.stop,autoBuy:true,autoSell:true}));
   if(st.mode!=='live'&&!(await dmxLiveConfirm(st.live.confirmPhrase))){await Api.aiCall('POST','/mode',{mode:'suggest'}).catch(()=>{});return{revert:1}}
   if(!st.running)await Api.aiCall('POST','/start',{});
   return{}}
