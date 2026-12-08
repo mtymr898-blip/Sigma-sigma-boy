@@ -8,7 +8,7 @@
 // هر ورود به معامله از دروازه‌ی evaluateRisk (engine.js) می‌گذرد. حد سود/ضرر نرم‌افزاری است
 // (سرور قیمت را پایش می‌کند؛ سفارش شرطی روی صرافی ثبت نمی‌شود) — محدودیت‌ها در docs/TRADING.md آمده است.
 // ===================================================================
-import { DEFAULT_SETTINGS, TF_MS, PRIMARY_TF, validateSettings, analyzeCandles, evaluateSignalOutcome, evaluateRisk, backtest, aggregateCandles, sizePosition, entryGuards } from "./engine.js";
+import { DEFAULT_SETTINGS, TF_MS, PRIMARY_TF, validateSettings, analyzeCandles, evaluateSignalOutcome, evaluateRisk, backtest, aggregateCandles, sizePosition, entryGuards, migrateSettings } from "./engine.js";
 
 export const LIVE_CONFIRM_PHRASE = "ACTIVATE LIVE TRADING";
 const K = { settings: "eng:settings", ctl: "eng:ctl", state: "eng:state", signals: "eng:signals", trades: "eng:trades", events: "eng:events", dca: "eng:dca" };
@@ -56,8 +56,7 @@ export function createTrading(deps) {
   }
 
   async function getSettings() {
-    const s = await load(K.settings, DEFAULT_SETTINGS);
-    const m = { ...DEFAULT_SETTINGS, ...s, params: { ...DEFAULT_SETTINGS.params, ...(s.params || {}) } };
+    const m = migrateSettings(await load(K.settings, DEFAULT_SETTINGS)); // تنظیمات نسخه‌های قبلی را پاک‌سازی می‌کند
     const cap = tradingState().cap; if (cap && m.maxOrderIrt > cap) m.maxOrderIrt = cap; // سقف سرور همیشه مقدم است
     return m;
   }

@@ -50,6 +50,34 @@ export const DEFAULT_SETTINGS = {
 
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 
+// ---------- مهاجرت تنظیمات ذخیره‌شده از نسخه‌های قبلی ----------
+// تنظیمات قدیمی (استراتژی EMA/RSI قبلی، کلیدهای نگهبان بیتکوین، minScore، takeProfitAtrMult …) دیگر معتبر نیستند.
+// نسخه‌ی قدیمی: پارامترهای استراتژی به پیش‌فرض‌های جدید برمی‌گردند و فقط انتخاب‌های ایمنی/سرمایه‌ی کاربر حفظ می‌شود.
+// نسخه‌ی جدید: فقط کلیدهای ناشناخته حذف می‌شوند.
+const KEEP_FROM_LEGACY = ["coins", "capitalIrt", "maxOrderIrt", "maxTotalExposureIrt", "maxDailyLossIrt", "autoBuy", "autoSell", "sellExternal", "onStop"];
+export function migrateSettings(stored) {
+  const out = structuredClone(DEFAULT_SETTINGS);
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return out;
+  const legacy = stored.strategy !== STRATEGIES[0];
+  if (legacy) {
+    for (const k of KEEP_FROM_LEGACY) if (k in stored) out[k] = stored[k];
+    const okCoins = Array.isArray(out.coins) && out.coins.length >= 1 && out.coins.length <= 10 && out.coins.every((c) => typeof c === "string");
+    if (!okCoins) out.coins = [...DEFAULT_SETTINGS.coins];
+    for (const k of ["autoBuy", "autoSell", "sellExternal"]) if (typeof out[k] !== "boolean") out[k] = DEFAULT_SETTINGS[k];
+    if (!["manage", "freeze"].includes(out.onStop)) out.onStop = DEFAULT_SETTINGS.onStop;
+    for (const k of ["capitalIrt", "maxOrderIrt", "maxTotalExposureIrt", "maxDailyLossIrt"]) { const [lo, hi] = NUM_RULES[k]; if (!Number.isFinite(out[k]) || out[k] < lo || out[k] > hi) out[k] = DEFAULT_SETTINGS[k]; }
+  } else {
+    for (const k of Object.keys(DEFAULT_SETTINGS)) if (k !== "params" && k in stored) out[k] = stored[k];
+    const P = stored.params && typeof stored.params === "object" ? stored.params : {};
+    for (const k of Object.keys(DEFAULT_SETTINGS.params)) if (k in P) out.params[k] = P[k];
+  }
+  if (out.maxOrderIrt > out.capitalIrt || out.maxTotalExposureIrt > out.capitalIrt || out.maxOrderIrt > out.maxTotalExposureIrt) {
+    out.capitalIrt = DEFAULT_SETTINGS.capitalIrt; out.maxOrderIrt = DEFAULT_SETTINGS.maxOrderIrt; out.maxTotalExposureIrt = DEFAULT_SETTINGS.maxTotalExposureIrt;
+  }
+  out.strategy = STRATEGIES[0]; out.timeframe = PRIMARY_TF;
+  return out;
+}
+
 // ---------- اعتبارسنجی تنظیمات (سمت سرور؛ اعتبارسنجی فرانت کافی نیست) ----------
 const NUM_RULES = {
   analysisIntervalSec: [60, 86400, true], monitorIntervalSec: [10, 600, true], maxOpenTrades: [1, 10, true],
