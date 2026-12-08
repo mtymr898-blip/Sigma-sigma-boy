@@ -21,6 +21,7 @@
 // ===================================================================
 
 import { createTrading } from "./trading.js";
+import { aggregateCandles } from "./engine.js";
 import { createAuth } from "./auth.js";
 import { createRubika } from "./rubika.js";
 import { seal, open as openSealed, fromB64u, deriveUserSecret, vaultAadFor, vaultSecretsFor, isStrongSecret } from "./vault.js";
@@ -548,7 +549,7 @@ async function forEachKeyedUser(env, fn) {
   for (const uid of ids) { try { await fn(userEnv(env, uid)); } catch (e) { console.error("user task:", e && e.code ? e.code : "error"); } }
 }
 async function takeSnapshot(env) { await forEachKeyedUser(env, async (u) => { await ensureKey(u); if (currentKey(u)) await buildPortfolio(u, { snapshot: true }); }); }
-let engineLoopBusy = false, btcLoopBusy = false;
+let engineLoopBusy = false;
 
 // ---------- سفارش‌گذاری ----------
 function tradingState(env) {
@@ -678,23 +679,22 @@ async function verifyOrder(env, clientOrderId) {
 async function fetchOhlc(env, coinId, tf, days) {
   if (!coinById(coinId)) throw new HttpError(404, "UNKNOWN_COIN", "ارز ناشناخته است.");
   return memo(`ohlc:${coinId}:${tf}:${days}`, 60000, async () => {
-    const to = Math.floor(Date.now() / 1000), from = to - days * 86400;
-    const j = await wallex(env, "/v1/udf/history", { query: { symbol: tmnSymbol(coinId), resolution: "60", from, to }, plain: true });
-    if (j.s === "no_data") return { candles: [], meta: { hasOhlc: false, hasVolume: false } };
-    if (j.s !== "ok" || !Array.isArray(j.t) || !Array.isArray(j.c) || j.t.length !== j.c.length) throw unexpected("v1/udf/history");
-    const arr = (k) => (Array.isArray(j[k]) && j[k].length === j.t.length ? j[k].map(num) : null);
-    const o = arr("o"), h = arr("h"), l = arr("l"), v = arr("v"), c = j.c.map(num);
-    const hasOhlc = !!(o && h && l && [...o, ...h, ...l].every(Number.isFinite));
-    const hasVolume = !!(v && v.every(Number.isFinite));
-    let candles = j.t.map((t, i) => ({ t: t * 1000, o: hasOhlc ? o[i] : c[i], h: hasOhlc ? h[i] : c[i], l: hasOhlc ? l[i] : c[i], c: c[i], v: hasVolume ? v[i] : NaN }))
-      .filter((k) => Number.isFinite(k.c) && k.c > 0);
-    if (tf === "4h") {
-      const B = 14400000, m = new Map();
-      for (const k of candles) { const b = Math.floor(k.t / B) * B; const g = m.get(b);
-        if (!g) m.set(b, { t: b, o: k.o, h: k.h, l: k.l, c: k.c, v: k.v, n: 1 });
-        else { g.h = Math.max(g.h, k.h); g.l = Math.min(g.l, k.l); g.c = k.c; g.v = g.v + k.v; g.n++; } }
-      candles = [...m.values()].filter((g) => g.n === 4).map(({ n, ...rest }) => rest); // فقط بازه‌های کامل
+    const toAll = Math.floor(Date.now() / 1000), fromAll = toAll - days * 86400, CHUNK = 30 * 86400; // بازه‌های بلند (مثلاً ۳ سال بک‌تست) تکه‌تکه گرفته می‌شود
+    const rows = new Map(); let hasOhlc = true, hasVolume = true, any = false;
+    for (let end = toAll; end > fromAll; end -= CHUNK) {
+      const from = Math.max(fromAll, end - CHUNK);
+      const j = await wallex(env, "/v1/udf/history", { query: { symbol: tmnSymbol(coinId), resolution: "60", from, to: end }, plain: true });
+      if (j.s === "no_data") continue;
+      if (j.s !== "ok" || !Array.isArray(j.t) || !Array.isArray(j.c) || j.t.length !== j.c.length) throw unexpected("v1/udf/history");
+      const arr = (k) => (Array.isArray(j[k]) && j[k].length === j.t.length ? j[k].map(num) : null);
+      const o = arr("o"), h = arr("h"), l = arr("l"), v = arr("v"), c = j.c.map(num);
+      const ohlcOk = !!(o && h && l && [...o, ...h, ...l].every(Number.isFinite)), volOk = !!(v && v.every(Number.isFinite));
+      hasOhlc = hasOhlc && ohlcOk; hasVolume = hasVolume && volOk; any = true;
+      j.t.forEach((ts, i) => rows.set(ts * 1000, { t: ts * 1000, o: ohlcOk ? o[i] : c[i], h: ohlcOk ? h[i] : c[i], l: ohlcOk ? l[i] : c[i], c: c[i], v: volOk ? v[i] : NaN }));
     }
+    if (!any) return { candles: [], meta: { hasOhlc: false, hasVolume: false } };
+    let candles = [...rows.values()].filter((k) => Number.isFinite(k.c) && k.c > 0).sort((a, b) => a.t - b.t);
+    if (tf === "4h") candles = aggregateCandles(candles, 14400000); // فقط بازه‌های کامل
     return { candles, meta: { hasOhlc, hasVolume } };
   });
 }
@@ -711,15 +711,6 @@ function getTrading(env) {
   const api = createTrading({
     env, HttpError, hasStore: !!env.STORE, hasApiKey: () => !!currentKey(env), kv: kvApi(env), coins: COINS, tmnSymbol, priceOf, num, decimalStr,
     tradingState: () => tradingState(env), getMarkets: () => getMarketsForDisplay(env),
-    // قیمت تازه‌ی بیتکوین برای حلقه‌ی ۱ثانیه‌ای (بدون حافظه‌ی نهان): میانگین بهترین خرید و فروش از دفتر سفارش
-    fastQuote: async (coinId) => {
-      const j = await wallex(env, "/v1/depth", { query: { symbol: tmnSymbol(coinId) }, attempts: 1, timeoutMs: 3000 });
-      const side = (a) => (Array.isArray(a) ? a.map((r) => num(r.price)).filter((x) => Number.isFinite(x) && x > 0) : []);
-      const bids = side(j.result && j.result.bid), asks = side(j.result && j.result.ask);
-      if (!bids.length || !asks.length) throw unexpected("v1/depth");
-      const bid = Math.max(...bids), ask = Math.min(...asks);
-      return { price: (bid + ask) / 2, bid, ask };
-    },
     fetchOhlc: (coinId, tf, days) => fetchOhlc(env, coinId, tf, days),
     getBalances: async () => { await assertKey(env); return liveBalances(env); },
     // سفارش واقعی خودکار (فقط بازار). همه‌ی بررسی‌های مسیر دستی + claim یکتا + استعلام وضعیت اعمال می‌شود.
@@ -882,11 +873,6 @@ export default {
   },
   async scheduled(event, env, ctx) { ctx.waitUntil(takeSnapshot(env).catch(() => {})); },
   // تیک موتور معاملاتی؛ server.js هر چند ثانیه صدا می‌زند (خود موتور فواصل را رعایت می‌کند)
-  async btcTick(event, env, ctx) {
-    if (!env.STORE || btcLoopBusy) return; btcLoopBusy = true;
-    try { await forEachKeyedUser(env, async (u) => { await ensureKey(u); if (currentKey(u)) await getTrading(u).btcTick(); }); }
-    catch (e) { console.error("btc tick:", e && e.message); } finally { btcLoopBusy = false; }
-  },
   async engineTick(event, env, ctx) {
     if (!env.STORE || engineLoopBusy) return; engineLoopBusy = true;
     try { await forEachKeyedUser(env, async (u) => { await ensureKey(u); if (currentKey(u)) await getTrading(u).tick(); }); }

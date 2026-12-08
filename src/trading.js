@@ -8,11 +8,12 @@
 // هر ورود به معامله از دروازه‌ی evaluateRisk (engine.js) می‌گذرد. حد سود/ضرر نرم‌افزاری است
 // (سرور قیمت را پایش می‌کند؛ سفارش شرطی روی صرافی ثبت نمی‌شود) — محدودیت‌ها در docs/TRADING.md آمده است.
 // ===================================================================
-import { DEFAULT_SETTINGS, TF_MS, validateSettings, analyzeCandles, evaluateSignalOutcome, evaluateRisk, backtest } from "./engine.js";
+import { DEFAULT_SETTINGS, TF_MS, PRIMARY_TF, validateSettings, analyzeCandles, evaluateSignalOutcome, evaluateRisk, backtest, aggregateCandles, sizePosition, entryGuards } from "./engine.js";
 
 export const LIVE_CONFIRM_PHRASE = "ACTIVATE LIVE TRADING";
-const K = { settings: "eng:settings", ctl: "eng:ctl", state: "eng:state", signals: "eng:signals", trades: "eng:trades", events: "eng:events", dca: "eng:dca", btc: "eng:btc" };
+const K = { settings: "eng:settings", ctl: "eng:ctl", state: "eng:state", signals: "eng:signals", trades: "eng:trades", events: "eng:events", dca: "eng:dca" };
 const CAP = { signals: 500, trades: 1000, events: 500 };
+const ANALYSIS_DAYS = 60; // ۶۰ روز × ۶ کندل ۴ساعته = ۳۶۰ کندل (حداقل ۲۵۰ برای EMA200)
 const LIVE_OPEN = ["open", "holding", "closing", "pending_entry", "needs_review"];
 const DEFAULT_CTL = { mode: "suggest", running: true, killed: false, killReason: null, killedAt: null, liveConfirmedAt: null, updatedAt: null };
 const TEHRAN_OFFSET_MS = 3.5 * 3600000; // ایران ساعت تابستانی ندارد
@@ -130,12 +131,12 @@ export function createTrading(deps) {
     if ((await getCtl()).killed) return fail([{ code: "KILL_SWITCH", message: "توقف اضطراری فعال شد؛ سفارش ارسال نشد." }]);
 
     let stop = a.stop ?? null, takeProfit = a.takeProfit ?? null;
-    if (a.kind === "strategy" && a.atr > 0) { stop = unit - s.stopAtrMult * a.atr; takeProfit = unit + s.takeProfitAtrMult * a.atr; }
+    if (a.kind === "strategy" && a.atr > 0) { stop = unit - s.stopAtrMult * a.atr; takeProfit = null; }
     if (stop !== null && !(stop > 0 && stop < unit)) return fail([{ code: "BAD_STOP", message: "حد ضرر باید زیر قیمت ورود و مثبت باشد." }]);
     if (takeProfit !== null && !(takeProfit > unit)) return fail([{ code: "BAD_TP", message: "حد سود باید بالای قیمت ورود باشد." }]);
     const at = iso(now());
     const trade = { id: tradeId, mode, kind: a.kind, coinId: a.coinId, symbol: `${a.coinId.toUpperCase()}/IRT`, side: "long", status: a.kind === "dca" ? "holding" : "open", openedAt: at,
-      signalId: a.signalId || null, reasonIn: a.reason || "", stop, takeProfit, atr: a.atr ?? null, trailing: !!a.trailing, trailingPct: a.trailingPct ?? null, highWater: unit,
+      signalId: a.signalId || null, reasonIn: a.reason || "", context: a.context || null, stop, takeProfit, atr: a.atr ?? null, trailing: !!a.trailing, trailingPct: a.trailingPct ?? null, highWater: unit,
       entry: null, exit: null, pnlIrt: null, pnlPct: null, closedAt: null, warnings: [], attempts: 0, exitFailures: 0 };
 
     // --- واقعی: اول رکورد pending ذخیره می‌شود تا اگر فرایند وسط ارسال بمیرد، سفارش «نامشخص» دیده شود نه «فراموش‌شده» ---
@@ -167,7 +168,7 @@ export function createTrading(deps) {
     trade.entry = { expectedPrice: info.ask, price: px, qty: q, costIrt: round(c), feeIrt: round(c * feeRate(s)), orderId: res.orderId, clientOrderId: clientId, verified: true,
       priceSource: exact ? "exchange" : "estimated_from_quote", feeSource: "assumed" };
     trade.status = a.kind === "dca" ? "holding" : "open"; trade.highWater = px;
-    if (a.kind === "strategy" && a.atr > 0) { trade.stop = px - s.stopAtrMult * a.atr; trade.takeProfit = px + s.takeProfitAtrMult * a.atr; }
+    if (a.kind === "strategy" && a.atr > 0) { trade.stop = px - s.stopAtrMult * a.atr; trade.takeProfit = null; trade.initialStop = trade.stop; trade.trailingStop = null; }
     if (!exact) trade.warnings.push("قیمت واقعی اجرا از والکس دریافت نشد؛ قیمت و کارمزد تخمینی‌اند.");
     await save(K.trades, trades);
     return { ok: true, trade };
@@ -176,7 +177,7 @@ export function createTrading(deps) {
   function finalize(t, reason, x) {
     const at = iso(now());
     t.exit = { reason, at, ...x }; t.status = "closed"; t.closedAt = at; t.exitReason = reason;
-    t.pnlIrt = round(x.proceedsIrt - x.feeIrt - cost(t)); t.pnlPct = cost(t) > 0 ? (t.pnlIrt / cost(t)) * 100 : null;
+    t.pnlIrt = round(x.proceedsIrt - x.feeIrt - cost(t)); t.grossPnlIrt = round(x.proceedsIrt - Number(t.entry.costIrt)); t.feesIrt = round(Number(t.entry.feeIrt) + Number(x.feeIrt)); t.pnlPct = cost(t) > 0 ? (t.pnlIrt / cost(t)) * 100 : null;
   }
 
   // ---------- بستن موقعیت ----------
@@ -238,12 +239,11 @@ export function createTrading(deps) {
         let ns = null;
         if (tr.trailing && tr.atr > 0) ns = tr.highWater - s.trailingAtrMult * tr.atr;
         if (tr.trailingPct > 0) ns = Math.max(ns ?? 0, tr.highWater * (1 - tr.trailingPct / 100));
-        if (ns !== null && ns > (tr.stop ?? 0)) { tr.stop = ns; dirty = true; }
+        if (ns !== null && ns > (tr.stop ?? 0)) { tr.stop = ns; tr.trailingStop = ns; dirty = true; } // حد ضرر فقط بالا می‌رود
       }
       let reason = null;
       if (tr.stop != null && px <= tr.stop) reason = "stop";
       else if (tr.takeProfit != null && px >= tr.takeProfit) reason = "take_profit";
-      else if (tr.kind === "strategy" && t - Date.parse(tr.openedAt) >= s.maxHoldHours * 3600000) reason = "timeout";
       if (reason) await closePosition(tr, reason, ctx); else if (dirty) await save(K.trades, trades);
     }
   }
@@ -264,17 +264,17 @@ export function createTrading(deps) {
 
   // ---------- تحلیل بازار و تولید سیگنال ----------
   async function runAnalysis(ctx) {
-    const { settings: s, ctl, trades, state, mk, t } = ctx; const tfMs = TF_MS[s.timeframe];
+    const { settings: s, ctl, trades, state, mk, t } = ctx; const tfMs = TF_MS[PRIMARY_TF];
     const signals = await load(K.signals, []); let changed = false; state.analysis = state.analysis || {};
     let balances = null;
     if (hasKey() && (ctl.mode === "suggest" || s.sellExternal)) { try { balances = await getBalances(); } catch (_) { /* پیشنهاد بدون موجودی هم کار می‌کند */ } }
     for (const coinId of s.coins) {
-      const info = marketInfo(mk, coinId); let ohlc;
-      try { ohlc = await fetchOhlc(coinId, s.timeframe, s.timeframe === "4h" ? 40 : 14); }
+      const info = marketInfo(mk, coinId); let ohlc, ohlc1h;
+      try { ohlc1h = await fetchOhlc(coinId, "1h", ANALYSIS_DAYS); ohlc = { candles: aggregateCandles(ohlc1h.candles, tfMs), meta: ohlc1h.meta }; } // ۴ساعته از تجمیع ۱ساعته؛ حداقل ۲۵۰ کندل ۴ساعته
       catch (e) { state.analysis[coinId] = { coinId, symbol: `${coinId.toUpperCase()}/IRT`, error: errMsg(e), analyzedAt: iso(t), signal: "none", dataQuality: { ok: false, issues: [errMsg(e)], warnings: [] }, reasons: ["دریافت داده‌ی بازار ناموفق بود."] }; continue; }
       let holding = trades.some((x) => x.mode === ctl.mode && x.coinId === coinId && x.status === "open" && x.kind === "strategy");
       if (!holding && balances && info) { const w = balances.find((x) => x.cur === coinId); holding = !!(w && w.available * info.price >= (info.minNotional || 0) && w.available > 0); }
-      const a = analyzeCandles(ohlc.candles, ohlc.meta, s, { holding, price: info ? info.ask : null, nowMs: t });
+      const a = analyzeCandles(ohlc.candles, ohlc.meta, s, { holding, price: info ? info.ask : null, nowMs: t, candles1h: ohlc1h.candles, meta1h: ohlc1h.meta });
       const sug = ctl.mode === "suggest" ? buildSuggestion(coinId, a, info, s, balances) : null;
       state.analysis[coinId] = { coinId, symbol: `${coinId.toUpperCase()}/IRT`, ...a, marketPrice: info ? info.price : null, priceSource: info ? info.source : null, holding, mode: ctl.mode, suggestion: sug };
       for (const sg of signals) if (sg.coinId === coinId && sg.signal === "buy" && (!sg.outcome || sg.outcome.status === "pending")) {
@@ -283,7 +283,7 @@ export function createTrading(deps) {
       if ((a.signal !== "buy" && a.signal !== "sell") || !a.candleT) continue;
       const key = `${coinId}:${a.candleT}:${a.signal}:${ctl.mode}`;
       if (signals.some((x) => x.key === key)) continue;
-      const sg = { id: "s" + hashId(key), key, at: iso(t), coinId, symbol: `${coinId.toUpperCase()}/IRT`, signal: a.signal, mode: ctl.mode, candleT: a.candleT, timeframe: s.timeframe, strategy: s.strategy,
+      const sg = { id: "s" + hashId(key), key, at: iso(t), coinId, symbol: `${coinId.toUpperCase()}/IRT`, signal: a.signal, mode: ctl.mode, candleT: a.candleT, timeframe: PRIMARY_TF, strategy: s.strategy,
         price: info ? info.price : a.price, changePct24h: a.changePct24h, trend: a.trend, indicators: a.indicators, entry: a.entry, stop: a.stop, takeProfit: a.takeProfit, rr: a.rr, riskPct: a.riskPct,
         score: a.score, scoreNote: a.scoreNote, reasons: a.reasons, dataQuality: { ok: a.dataQuality.ok, warnings: a.dataQuality.warnings, bars: a.dataQuality.bars, lastCandleAt: a.dataQuality.lastCandleAt },
         status: "new", statusNote: "", tradeId: null, outcome: a.signal === "buy" ? { status: "pending" } : null, suggestion: sug };
@@ -325,8 +325,18 @@ export function createTrading(deps) {
     if (!ctl.running || ctl.killed) { sg.status = "not_executed"; sg.statusNote = "موتور متوقف است."; return; }
     if (a.signal === "buy") {
       if (!s.autoBuy) { sg.status = "skipped"; sg.statusNote = "خرید خودکار غیرفعال است."; return; }
-      if (a.score < s.minScore) { sg.status = "skipped"; sg.statusNote = `امتیاز ${a.score} کمتر از آستانه‌ی ${s.minScore} است.`; return; }
-      const r = await openPosition({ kind: "strategy", coinId: sg.coinId, amountIrt: s.maxOrderIrt, atr: a.indicators.atr, trailing: s.trailingStop, signalId: sg.id, reason: a.reasons.join(" | "), seed: sg.key }, ctx);
+      const info = marketInfo(ctx.mk, sg.coinId); const blockSig = async (failures) => { sg.status = "blocked"; sg.statusNote = failures.map((f) => f.message).join(" | "); await addEvent("risk_block", `${sg.symbol}: ${sg.statusNote}`); };
+      if (!info) return blockSig([{ code: "NO_PRICE", message: "قیمت بازار برای محاسبه‌ی حجم در دسترس نیست." }]);
+      let freeIrt; try { const w = (await getBalances()).find((x) => x.cur === "tmn"); freeIrt = w ? w.available : 0; } catch (e) { return blockSig([{ code: "NO_ACCOUNT", message: "دریافت موجودی حساب ممکن نشد: " + errMsg(e) }]); }
+      const rc = computeRisk(ctx); const equity = Math.max(0, s.capitalIrt + rc.realizedTotal); // «کل سرمایه» = سرمایه‌ی تعیین‌شده + سود/زیان بسته‌شده
+      const unit = info.ask * (1 + slip(s)); const stopPx = unit - s.stopAtrMult * a.indicators.atr;
+      const sz = sizePosition({ capitalIrt: equity, riskPct: s.riskPerTradePct, entry: unit, stop: stopPx, maxOrderIrt: s.maxOrderIrt, freeIrt, exposureLeftIrt: s.maxTotalExposureIrt - rc.exposure, feePct: s.feePct });
+      if (!sz.ok) return blockSig([{ code: "BAD_SIZE", message: "حجم محاسبه‌شده صفر است (سرمایه آزاد یا سقف‌ها کافی نیست)." }]);
+      const mine = trades.filter((x) => x.mode === ctl.mode && x.kind === "strategy");
+      const guard = entryGuards({ nowMs: now(), coinId: sg.coinId, signalCloseMs: a.candleT + TF_MS[PRIMARY_TF], closedTrades: mine.filter((x) => x.status === "closed"), openTrades: mine.filter((x) => x.status === "open"), newRiskIrt: sz.actualRiskIrt, settings: { ...s, capitalIrt: equity } });
+      if (!guard.ok) return blockSig(guard.failures);
+      const ind = a.indicators; const context = { atr: ind.atr, emaTrend: ind.emaTrend, resistance: ind.resistance, htfRsi: ind.htfRsi, htfEma: ind.htfEma, volRatio: ind.volRatio, volumeFilterActive: a.volumeFilterActive, riskAmountIrt: Math.round(sz.actualRiskIrt), sizedBy: sz.limitedBy || "risk" };
+      const r = await openPosition({ kind: "strategy", coinId: sg.coinId, amountIrt: sz.amountIrt, atr: ind.atr, trailing: true, context, signalId: sg.id, reason: a.reasons.join(" | "), seed: sg.key }, ctx);
       if (r.ok) { sg.status = "executed"; sg.tradeId = r.trade.id; sg.statusNote = "سفارش واقعی ثبت و تأیید شد."; }
       else { sg.status = "blocked"; sg.statusNote = r.failures.map((f) => f.message).join(" | "); await addEvent("risk_block", `${sg.symbol}: ${sg.statusNote}`); }
     } else {
@@ -362,74 +372,7 @@ export function createTrading(deps) {
     }
   }
 
-  // ======================= حالت «بیتکوین» (نگهبان) =======================
-  // هر ~۱ ثانیه قیمت بیتکوین (میانگین بهترین خرید/فروش) خوانده و با بررسی قبلی مقایسه می‌شود:
-  //   افت ≥ گام  → فروش کل موجودی بیتکوین؛   رشد ≥ گام → خرید با کل تومان در دسترس (حداکثر سقف سفارش سرور).
-  // همه‌ی دروازه‌های واقعی (قفل سرور، تأیید صریح، توقف اضطراری، سقف مبلغ، شناسه‌ی یکتای سفارش، تأیید پرشدن) همان‌ها هستند.
-  // کارمزد در سود/زیان محاسبه‌شده لحاظ نیست (والکس آن را در پاسخ نمی‌دهد).
-  const BTC_ID = "btc"; const irDay = (t) => new Date(t + 12600000).toISOString().slice(0, 10);
-  let btcBusy = false, btcPrev = null, btcMemAt = 0, btcMemMode = "suggest", btcBackoffUntil = 0, btcFails = 0, btcLast = null, btcLastErr = null; const btcBlockAt = {};
-  async function btcLoad() { const B = await load(K.btc, { day: null, ordersToday: 0, pnlToday: 0, pnlTotal: 0, cost: null, seq: 0, trades: [] }); const d = irDay(now()); if (B.day !== d) { B.day = d; B.ordersToday = 0; B.pnlToday = 0; } return B; }
-  async function btcQuote() {
-    if (deps.fastQuote) { const q = await deps.fastQuote(BTC_ID); if (!q || !(q.price > 0)) throw new Error("قیمت بیتکوین نامعتبر است."); return q; }
-    const mk = await getMarkets(); const info = marketInfo(mk, BTC_ID); if (!info || info.stale) throw new Error("قیمت بیتکوین در دسترس نیست یا کهنه است.");
-    return { price: info.bid > 0 && info.ask > 0 ? (info.bid + info.ask) / 2 : info.price, bid: info.bid, ask: info.ask };
-  }
-  async function btcHalt(ctl, type, message) { ctl.running = false; await patchCtl((c) => { c.running = false; }); await addEvent(type, message); btcPrev = null; }
-  async function btcTick() {
-    if (btcBusy) return { skipped: "busy" };
-    const t0 = now(); if (btcMemMode !== "btc" && t0 - btcMemAt < 5000) return { idle: true };
-    btcBusy = true;
-    try {
-      const ctl = await getCtl(); btcMemAt = t0; btcMemMode = ctl.mode;
-      if (ctl.mode !== "btc" || !ctl.running || ctl.killed) { btcPrev = null; return { idle: true }; }
-      if (t0 < btcBackoffUntil) return { backoff: true };
-      const s = await getSettings(); let q;
-      try { q = await btcQuote(); } catch (e) { btcLastErr = { at: iso(t0), message: errMsg(e) }; btcPrev = null; return { error: true }; }
-      const p = q.price, prev = btcPrev; btcPrev = p; btcLast = { price: p, bid: q.bid, ask: q.ask, at: iso(t0) };
-      if (prev == null) return { baseline: true };
-      const d = p - prev; if (d > -s.btcStepIrt && d < s.btcStepIrt) return { hold: true };
-      return await btcAct(d < 0 ? "sell" : "buy", q, s, ctl, d);
-    } finally { btcBusy = false; }
-  }
-  async function btcAct(side, q, s, ctl, delta) {
-    const gate = liveGate(ctl); const B = await btcLoad();
-    if (!gate.serverUnlocked || !gate.confirmed) { await btcHalt(ctl, "risk_halt", "حالت بیتکوین: قفل سرور یا تأیید صریح برقرار نیست؛ متوقف شد."); return { halted: true }; }
-    if (B.ordersToday >= s.btcMaxOrdersPerDay) { await btcHalt(ctl, "risk_halt", `حالت بیتکوین: سقف ${s.btcMaxOrdersPerDay} سفارش در روز پر شد؛ متوقف شد.`); return { halted: true }; }
-    if (B.pnlToday <= -s.maxDailyLossIrt) { await btcHalt(ctl, "risk_halt", `حالت بیتکوین: زیان امروز به سقف ${s.maxDailyLossIrt} تومان رسید؛ متوقف شد.`); return { halted: true }; }
-    let info, bal;
-    try { const mk = await getMarkets(); info = marketInfo(mk, BTC_ID); if (!info) throw new Error("اطلاعات بازار بیتکوین موجود نیست."); bal = await getBalances(); }
-    catch (e) { btcLastErr = { at: iso(now()), message: errMsg(e) }; btcBackoffUntil = now() + 3000; return { error: true }; }
-    const slipv = slip(s), dp = stepDp(info); let qty, budgetNote = "";
-    if (side === "sell") { const w = bal.find((x) => x.cur === BTC_ID); qty = floorQty(w ? w.available : 0, info.step); if (!(qty > 0) || qty < info.minQty || qty * q.bid < info.minNotional) return { noop: "nothing_to_sell" }; }
-    else {
-      const w = bal.find((x) => x.cur === "tmn"); const cap = tradingState().cap || Infinity; const budget = Math.min((w ? w.available : 0) * 0.995, cap * 0.99);
-      qty = floorQty(budget / (q.ask * (1 + slipv)), info.step); if (!(qty > 0) || qty < info.minQty || qty * q.ask < info.minNotional) return { noop: "no_toman" };
-    }
-    B.seq += 1; const id = "bt" + hashId(`${B.seq}|${side}|${now()}`); const qStr = decimalStr(qty, dp); let res;
-    btcPrev = null; // بعد از هر اقدام، مقایسه از قیمت تازه شروع می‌شود
-    try { res = await placeLiveOrder({ coinId: BTC_ID, side, amount: qStr, id, isExit: side === "sell" }); }
-    catch (e) {
-      await save(K.btc, B);
-      if (liveError(e) === "unknown") { const st0 = await load(K.state, {}); await pauseForReview({ ctl, state: st0 }, `حالت بیتکوین: نتیجه‌ی سفارش ${side === "sell" ? "فروش" : "خرید"} نامشخص است؛ در والکس بررسی کنید.`); await save(K.state, st0); return { review: true }; }
-      btcFails += 1; btcLastErr = { at: iso(now()), message: errMsg(e) }; btcBackoffUntil = now() + (e && e.status === 429 ? 15000 : 3000);
-      const k = errMsg(e); if (now() - (btcBlockAt[k] || 0) > 30000) { btcBlockAt[k] = now(); await addEvent("risk_block", `حالت بیتکوین: سفارش ${side === "sell" ? "فروش" : "خرید"} انجام نشد: ${k}`); }
-      if (btcFails >= 5) { btcFails = 0; await btcHalt(ctl, "risk_halt", "حالت بیتکوین: ۵ خطای پیاپی در ثبت سفارش؛ متوقف شد."); }
-      return { failed: true };
-    }
-    const f = res && res.fill;
-    if (!res.verified || !f || f.active || !(f.matched > 0)) { await save(K.btc, B); const st0 = await load(K.state, {}); await pauseForReview({ ctl, state: st0 }, "حالت بیتکوین: اجرای سفارش تأیید نشد؛ بررسی دستی لازم است."); await save(K.state, st0); return { review: true }; }
-    btcFails = 0; const value = Number(f.execSum) > 0 ? Number(f.execSum) : Number(f.matched) * Number(f.execPrice); let pnl = null;
-    if (side === "buy") B.cost = value; else { if (B.cost != null) { pnl = value - B.cost; B.pnlToday += pnl; B.pnlTotal += pnl; } B.cost = null; }
-    B.ordersToday += 1; B.trades.push({ t: iso(now()), side, qty: Number(f.matched), price: Number(f.execPrice) || q.price, valueIrt: Math.round(value), pnlIrt: pnl == null ? null : Math.round(pnl), deltaIrt: Math.round(delta) });
-    B.trades = B.trades.slice(-500); await save(K.btc, B);
-    return { traded: side };
-  }
-  async function btcReport() {
-    const ctl = await getCtl(), s = await getSettings(), B = await btcLoad();
-    return { mode: ctl.mode, active: ctl.mode === "btc", running: ctl.running, killed: ctl.killed, stepIrt: s.btcStepIrt, maxOrdersPerDay: s.btcMaxOrdersPerDay, maxDailyLossIrt: s.maxDailyLossIrt, serverCapIrt: tradingState().cap,
-      last: btcLast, lastError: btcLastErr, ordersToday: B.ordersToday, pnlTodayIrt: Math.round(B.pnlToday), pnlTotalIrt: Math.round(B.pnlTotal), pnlNote: "سود/زیان بدون کارمزد؛ فقط برای معامله‌هایی که خرید آن‌ها را همین حالت انجام داده.", trades: B.trades.slice(-100).reverse() };
-  }
+
   async function tick(opts = {}) {
     if (tickRunning) return { skipped: "busy" };
     tickRunning = true;
@@ -437,7 +380,10 @@ export function createTrading(deps) {
   }
   async function tickInner({ forceAnalysis = false } = {}) {
     const t = now(); lastTickAt = t; await recoverOnce(); // (در صورت اجرای قبلی از handle، بی‌اثر است)
-    const ctl = await getCtl(); if (ctl.mode === "btc") return { btc: true }; // حالت بیتکوین حلقه‌ی ۱ثانیه‌ای خودش را دارد
+    const ctl = await getCtl();
+    if (!["suggest", "live"].includes(ctl.mode)) { // مثلاً «btc» از نسخه‌ی قبلی (نگهبان بیتکوین حذف شده) → حالت ایمن
+      await patchCtl((c) => { c.mode = "suggest"; c.running = false; c.liveConfirmedAt = null; }); await addEvent("mode_changed", `حالت نامعتبر «${ctl.mode}» به «suggest» برگشت (قابلیت حذف شده است).`, { from: ctl.mode, to: "suggest" }); return { reset: true };
+    }
     const s = await getSettings();
     const state = await load(K.state, {}); const trades = await load(K.trades, []);
     const hasOpen = trades.some((x) => x.mode === ctl.mode && x.status === "open");
@@ -471,16 +417,17 @@ export function createTrading(deps) {
     if (!info || (a.signal !== "buy" && a.signal !== "sell") || !a.entry) return null;
     const dp = stepDp(info); const price = a.signal === "buy" ? info.ask : info.bid; const notes = [];
     if (a.signal === "buy") {
-      let amount = s.maxOrderIrt;
       const tmn = balances ? (balances.find((x) => x.cur === "tmn") || {}).available : undefined;
-      if (Number.isFinite(tmn) && tmn * 0.98 < amount) { amount = tmn * 0.98; notes.push("مبلغ به‌اندازه‌ی موجودی تومانی شما (با کمی حاشیه) کاهش یافت."); }
-      const qty = floorQty(amount / price, info.step); const cost = qty * price;
+      const stopPx = price - s.stopAtrMult * a.indicators.atr;
+      const sz = sizePosition({ capitalIrt: s.capitalIrt, riskPct: s.riskPerTradePct, entry: price, stop: stopPx, maxOrderIrt: s.maxOrderIrt, freeIrt: Number.isFinite(tmn) ? tmn * 0.98 : Infinity, exposureLeftIrt: s.maxTotalExposureIrt, feePct: s.feePct });
+      if (sz.limitedBy === "freeBalance") notes.push("مبلغ به‌اندازه‌ی موجودی تومانی شما (با کمی حاشیه) کاهش یافت.");
+      const qty = sz.ok ? floorQty(sz.amountIrt / price, info.step) : 0; const cost = qty * price;
       if (!(qty > 0) || (info.minNotional > 0 && cost < info.minNotional)) notes.push("با سقف/موجودی فعلی به حداقل سفارش صرافی نمی‌رسد؛ سقف هر معامله را در تنظیمات بالاتر ببرید یا موجودی را افزایش دهید.");
-      const sellPlan = [`حد سود: ${nf(a.takeProfit)} تومان (حدود ${(((a.takeProfit / price) - 1) * 100).toFixed(1)}٪ بالاتر از ورود) — با رسیدن به آن بفروشید.`,
-        `حد ضرر: ${nf(a.stop)} تومان (حدود ${(((1 - a.stop / price)) * 100).toFixed(1)}٪ پایین‌تر) — اگر قیمت به آن رسید برای محدود کردن زیان بفروشید.`,
-        `اگر روند نزولی شد یا RSI به ${s.params.rsiExit} رسید، همین‌جا سیگنال فروش اعلام می‌شود.`, `سقف زمان نگهداری پیشنهادی: ${s.maxHoldHours} ساعت.`];
-      return { side: "buy", coinId, price: decimalStr(price, dpOf(info)), qty: decimalStr(qty, dp), amountIrt: round(cost), stop: a.stop, takeProfit: a.takeProfit, rr: a.rr, sellPlan, notes,
-        sizing: `مبلغ = سقف هر معامله در تنظیمات (${nf(s.maxOrderIrt)} تومان)` + (notes.length ? " با اصلاح بالا" : "") + ". حد ضرر و سود باید خودتان پایش کنید (در سفارش دستی خودکار نیست)." };
+      const sellPlan = [`حد ضرر اولیه: ${nf(stopPx)} تومان (${s.stopAtrMult}×ATR، حدود ${(((1 - stopPx / price)) * 100).toFixed(1)}٪ پایین‌تر از ورود) — اگر قیمت به آن رسید بفروشید.`,
+        `حد ضرر متحرک: بالاترین قیمت پس از خرید − ${s.trailingAtrMult}×ATR (حدود ${nf(s.trailingAtrMult * a.indicators.atr)} تومان). فقط بالا می‌رود، هرگز پایین نمی‌آید؛ حد سود ثابت ندارد.`,
+        `اگر قیمت بسته‌شدن ۴ساعته پایین‌تر از کمترین قیمت ${s.params.exitLookback} کندل قبلی (${nf(a.indicators.lowestExit)}) شد، سیگنال فروش اعلام می‌شود.`];
+      return { side: "buy", coinId, price: decimalStr(price, dpOf(info)), qty: decimalStr(qty, dp), amountIrt: round(cost), stop: stopPx, takeProfit: null, rr: null, sellPlan, notes,
+        sizing: `حجم = ریسک ${s.riskPerTradePct}٪ سرمایه (${nf(sz.riskAmountIrt || 0)} تومان) ÷ فاصله‌ی حد ضرر` + (sz.limitedBy ? ` — با سقف «${sz.limitedBy}» محدود شد` : "") + ". حد ضرر را خودتان پایش کنید (در سفارش دستی خودکار نیست)." };
     }
     const w = balances ? balances.find((x) => x.cur === coinId) : null; const qty = w ? floorQty(w.available, info.step) : null;
     if (qty === null) notes.push("موجودی شما در دسترس نبود؛ مقدار را خودتان وارد کنید.");
@@ -495,7 +442,7 @@ export function createTrading(deps) {
   async function buildFeed() {
     const ctl = await getCtl(); const s = await getSettings(); const state = await load(K.state, {});
     const trades = await load(K.trades, []); const signals = await load(K.signals, []); const events = await load(K.events, []);
-    const tfMs = TF_MS[s.timeframe]; const msgs = []; const seen = new Set();
+    const tfMs = TF_MS[PRIMARY_TF]; const msgs = []; const seen = new Set();
     const push = (m) => { if (seen.has(m.id)) return; seen.add(m.id); msgs.push({ important: false, severity: "info", lines: [], ...m }); };
     const modeFa = "واقعی";
     if (ctl.mode === "suggest") {
@@ -504,7 +451,7 @@ export function createTrading(deps) {
         if (a.error || (a.dataQuality && !a.dataQuality.ok)) push({ id: `err:${a.coinId}`, t: a.analyzedAt, kind: "analysis", severity: "warn", title: `${sym}: تحلیل معتبر نیست`, lines: (a.dataQuality && a.dataQuality.issues) || [a.error] });
         else if ((a.signal === "buy" || a.signal === "sell") && a.suggestion) {
           const g = a.suggestion; const lines = [...(a.reasons || []).map((r) => "• " + r)];
-          lines.push(`قیمت لحظه‌ای: ${nf(a.marketPrice || g.price)} تومان | RSI ${a.indicators.rsi.toFixed(0)} | امتیاز انطباق ${a.score}/100`);
+          lines.push(`قیمت لحظه‌ای: ${nf(a.marketPrice || g.price)} تومان | RSI ۱ساعته ${Number.isFinite(a.indicators.htfRsi) ? a.indicators.htfRsi.toFixed(0) : "—"} | امتیاز انطباق ${a.score}/100`);
           if (g.side === "buy") lines.push(`چقدر بخرید: ${g.qty} ${a.coinId.toUpperCase()} ≈ ${nf(g.amountIrt)} تومان`, `قیمت ورود پیشنهادی: ${g.price} تومان`);
           else lines.push(g.qty ? `چقدر بفروشید: ${g.qty} ${a.coinId.toUpperCase()} ≈ ${nf(g.amountIrt)} تومان` : "مقدار فروش را خودتان وارد کنید.");
           push({ id: `now:${a.coinId}:${a.candleT}:${a.signal}`, t: iso(a.candleT + tfMs), kind: "suggestion", important: true, severity: g.side === "buy" ? "good" : "warn", title: `پیشنهاد ${SIG_FA[a.signal]} ${sym}`,
@@ -515,16 +462,17 @@ export function createTrading(deps) {
       for (const sg of signals.filter((x) => x.mode === "suggest").slice(-20)) {
         if (seen.has(`now:${sg.coinId}:${sg.candleT}:${sg.signal}`)) continue;
         push({ id: `past:${sg.id}`, t: iso(sg.candleT + tfMs), kind: "suggestion_past", title: `پیشنهاد قبلی: ${SIG_FA[sg.signal]} ${sg.symbol}`,
-          lines: [`قیمت ورود ${nf(sg.entry)} | حد ضرر ${sg.stop ? nf(sg.stop) : "—"} | حد سود ${sg.takeProfit ? nf(sg.takeProfit) : "—"}`, sg.outcome ? "نتیجه: " + (OUT_FA[sg.outcome.status] || sg.outcome.status) : ""].filter(Boolean) });
+          lines: [`قیمت ورود ${nf(sg.entry)} | حد ضرر اولیه ${sg.stop ? nf(sg.stop) : "—"}`, sg.outcome ? "نتیجه: " + (OUT_FA[sg.outcome.status] || sg.outcome.status) : ""].filter(Boolean) });
       }
     } else {
       for (const t of trades.filter((x) => x.mode === ctl.mode)) {
         if (!t.entry) continue; const sym = t.symbol; const e = t.entry; const warn = (t.warnings || []).slice(-2);
         push({ id: `open:${t.id}`, t: t.openedAt, kind: "trade_open", important: true, severity: "info", title: `${KIND_FA[t.kind] || "خرید"} ${sym} (${modeFa})`,
           lines: [`مقدار: ${e.qty} ${t.coinId.toUpperCase()} | قیمت: ${nf(e.price)} تومان${e.priceSource === "exchange" ? "" : " (تخمینی)"} | مبلغ: ${nf(e.costIrt)} تومان`,
-            t.stop ? `حد ضرر: ${nf(t.stop)} | حد سود: ${t.takeProfit ? nf(t.takeProfit) : "—"}` : "بدون حد ضرر/سود خودکار", t.reasonIn ? "دلیل ورود: " + t.reasonIn.split(" | ").join(" • ") : "", ...warn].filter(Boolean) });
+            t.stop ? `حد ضرر: ${nf(t.stop)}${t.initialStop ? ` (اولیه ${nf(t.initialStop)})` : ""}${t.takeProfit ? ` | حد سود: ${nf(t.takeProfit)}` : ""}` : "بدون حد ضرر/سود خودکار",
+            t.context ? `ATR ${nf(t.context.atr)} | EMA200 ${nf(t.context.emaTrend)} | RSI ۱ساعته ${Number.isFinite(t.context.htfRsi) ? t.context.htfRsi.toFixed(0) : "—"} | ${t.context.volumeFilterActive === false ? "فیلتر حجم غیرفعال" : `حجم ×${Number.isFinite(t.context.volRatio) ? t.context.volRatio.toFixed(2) : "—"}`} | ریسک ${nf(t.context.riskAmountIrt)} تومان` : "", t.reasonIn ? "دلیل ورود: " + t.reasonIn.split(" | ").join(" • ") : "", ...warn].filter(Boolean) });
         if (t.status === "closed" && t.exit) push({ id: `close:${t.id}`, t: t.closedAt, kind: "trade_close", important: true, severity: t.pnlIrt > 0 ? "good" : t.pnlIrt < 0 ? "bad" : "info", title: `فروش ${sym} — ${EXIT_FA[t.exitReason] || t.exitReason} (${modeFa})`,
-          lines: [t.exit.price ? `قیمت فروش: ${nf(t.exit.price)} تومان${t.exit.priceSource === "exchange" ? "" : " (تخمینی)"}` : "", Number.isFinite(t.pnlIrt) ? `سود/زیان خالص: ${nf(t.pnlIrt)} تومان (${t.pnlPct.toFixed(2)}٪) پس از کارمزد` : "سود/زیان ثبت نشد (رفع دستی)", `مدت نگهداری: ${Math.max(1, Math.round((Date.parse(t.closedAt) - Date.parse(t.openedAt)) / 60000))} دقیقه`].filter(Boolean) });
+          lines: [t.exit.price ? `قیمت فروش: ${nf(t.exit.price)} تومان${t.exit.priceSource === "exchange" ? "" : " (تخمینی)"}` : "", Number.isFinite(t.pnlIrt) ? `سود/زیان خالص: ${nf(t.pnlIrt)} تومان (${t.pnlPct.toFixed(2)}٪) پس از کارمزد${Number.isFinite(t.grossPnlIrt) ? ` — ناخالص ${nf(t.grossPnlIrt)} | کارمزد ${nf(t.feesIrt)}` : ""}` : "سود/زیان ثبت نشد (رفع دستی)", `مدت نگهداری: ${Math.max(1, Math.round((Date.parse(t.closedAt) - Date.parse(t.openedAt)) / 60000))} دقیقه`].filter(Boolean) });
         if (t.status === "needs_review") push({ id: `review:${t.id}`, t: t.openedAt, kind: "alert", important: true, severity: "bad", title: `${sym}: نیازمند بررسی دستی`, lines: warn.length ? warn : ["وضعیت سفارش نامشخص است؛ در والکس بررسی کنید."] });
       }
       for (const sg of signals.filter((x) => x.mode === ctl.mode && (x.status === "blocked" || x.status === "skipped")).slice(-10))
@@ -600,7 +548,6 @@ export function createTrading(deps) {
         return { items: all.slice(0, limitN), total: all.length };
       }
       case "GET /performance": { const trades = await load(K.trades, []); return { live: perf(trades, "live") }; }
-      case "GET /btc": return btcReport();
       case "GET /events": { const ev = await load(K.events, []); return { items: ev.slice(-100).reverse() }; }
       case "POST /analyze": { limit("analyze", 10); return { result: await tick({ forceAnalysis: true }), status: await buildStatus() }; }
       case "POST /mode": return setMode(body);
@@ -623,11 +570,11 @@ export function createTrading(deps) {
 
   async function setMode(body) {
     limit("ctl", 20);
-    const mode = body && body.mode; if (!["suggest", "live", "btc"].includes(mode)) throw bad(400, "INVALID_MODE", "حالت باید suggest یا live باشد.");
+    const mode = body && body.mode; if (!["suggest", "live"].includes(mode)) throw bad(400, "INVALID_MODE", "حالت باید suggest یا live باشد.");
     const trades = await load(K.trades, []); const ctl = await getCtl();
     const blocking = trades.filter((x) => x.mode !== mode && LIVE_OPEN.includes(x.status));
     if (blocking.length) throw bad(409, "OPEN_POSITIONS_OTHER_MODE", `${blocking.length} موقعیت باز یا نامشخص در حالت «${blocking[0].mode}» وجود دارد؛ ابتدا آن‌ها را ببندید/بررسی کنید.`);
-    if (mode === "live" || mode === "btc") {
+    if (mode === "live") {
       const gate = liveGate(ctl);
       if (!gate.serverUnlocked) throw bad(403, "LIVE_LOCKED_BY_SERVER", "معامله‌ی واقعی در تنظیمات سرور فعال نیست (TRADING_ENABLED و AUTO_TRADING_ENABLED باید true باشند و کلید API/سقف سفارش تنظیم شده باشد).", { public: { reasons: gate.reasons } });
       if (body.confirm !== LIVE_CONFIRM_PHRASE || body.ack !== true) throw bad(400, "CONFIRM_REQUIRED", `برای فعال‌سازی حالت واقعی باید عبارت دقیق «${LIVE_CONFIRM_PHRASE}» را بفرستید و ack=true بگذارید.`);
@@ -641,7 +588,7 @@ export function createTrading(deps) {
   async function startEngine() {
     limit("ctl", 20); const ctl = await getCtl();
     if (ctl.killed) throw bad(409, "KILL_SWITCH_ACTIVE", "توقف اضطراری فعال است؛ ابتدا آن را لغو کنید.");
-    if (ctl.mode === "live" || ctl.mode === "btc") { const g = liveGate(ctl); if (!g.serverUnlocked || !g.confirmed) throw bad(403, "LIVE_NOT_CONFIRMED", "حالت واقعی باید دوباره با تأیید صریح فعال شود."); }
+    if (ctl.mode === "live") { const g = liveGate(ctl); if (!g.serverUnlocked || !g.confirmed) throw bad(403, "LIVE_NOT_CONFIRMED", "حالت واقعی باید دوباره با تأیید صریح فعال شود."); }
     await patchCtl((c) => { c.running = true; c.startedAt = iso(now()); }); await addEvent("start", `موتور در حالت «${ctl.mode}» شروع شد.`);
     return buildStatus();
   }
@@ -729,13 +676,12 @@ export function createTrading(deps) {
     const s0 = await getSettings(); const v = validateSettings(body && body.settings, { current: s0, allowedCoins, envCapIrt: tradingState().cap });
     if (!v.ok) throw bad(400, "INVALID_SETTINGS", v.errors.join(" "));
     const s = v.settings; const coinId = String((body && body.coinId) || s.coins[0]).toLowerCase(); if (!allowedCoins.includes(coinId)) throw bad(400, "INVALID", "ارز نامعتبر است.");
-    const tf = (body && body.timeframe) || s.timeframe; if (!TF_MS[tf]) throw bad(400, "INVALID", "تایم‌فریم نامعتبر است."); s.timeframe = tf;
-    const days = Number((body && body.days) || 30); if (!Number.isInteger(days) || days < 7 || days > 90) throw bad(400, "INVALID", "days باید عدد صحیح بین ۷ و ۹۰ باشد.");
-    const ohlc = await fetchOhlc(coinId, tf, days); const t = now();
-    const candles = ohlc.candles.filter((c) => c.t + TF_MS[tf] <= t);
-    const r = backtest(candles, ohlc.meta, s);
-    return { coinId, timeframe: tf, requestedDays: days, dataSource: "والکس udf/history (کندل ۱ساعته)", disclaimer: "نتیجه‌ی تاریخی است و سودآوری آینده را تضمین نمی‌کند.", ...r };
+    const days = Number((body && body.days) || 365); if (!Number.isInteger(days) || days < 90 || days > 1100) throw bad(400, "INVALID", "days باید عدد صحیح بین ۹۰ و ۱۱۰۰ باشد (برای EMA200 چهارساعته حداقل ۹۰ روز لازم است؛ ۳ سال = ۱۰۹۵).");
+    const ohlc = await fetchOhlc(coinId, "1h", days); const t = now(); const tfMs = TF_MS[PRIMARY_TF];
+    const c1h = ohlc.candles.filter((c) => c.t + TF_MS["1h"] <= t); const c4 = aggregateCandles(c1h, tfMs).filter((c) => c.t + tfMs <= t);
+    const r = backtest(c4, c1h, ohlc.meta, s);
+    return { coinId, timeframe: PRIMARY_TF, requestedDays: days, dataSource: "والکس udf/history (کندل ۱ساعته؛ ۴ساعته از تجمیع آن ساخته شده)", disclaimer: "نتیجه‌ی تاریخی است و سودآوری آینده را تضمین نمی‌کند. اگر تعداد معاملات کم یا بازه کوتاه باشد، سوددهی اثبات نمی‌شود.", ...r };
   }
 
-  return { handle, tick, btcTick, LIVE_CONFIRM_PHRASE };
+  return { handle, tick, LIVE_CONFIRM_PHRASE };
 }
