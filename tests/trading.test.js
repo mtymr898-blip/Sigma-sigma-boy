@@ -245,3 +245,14 @@ test("حالت قدیمی btc در دیتای ذخیره‌شده → به حا�
   const S = setup({ envExtra: LIVE_ENV }); S.kvMap.set("eng:ctl", { mode: "btc", running: true, killed: false, liveConfirmedAt: "x" });
   await S.tr.tick(); const st = await S.api("GET", "/status"); assert.equal(st.mode, "suggest"); assert.equal(st.running, false); assert.equal(S.st.calls.length, 0);
 });
+
+test("مهاجرت: تنظیمات ذخیره‌شده‌ی نسخه‌ی قبلی (کلیدهای قدیمی) پاک‌سازی می‌شود و فعال‌سازی خودکار خطا نمی‌دهد", async () => {
+  const S = setup({ envExtra: LIVE_ENV });
+  S.kvMap.set("eng:settings", { strategy: "ema_rsi_atr_v1", timeframe: "1h", coins: ["btc"], capitalIrt: 3_000_000, maxOrderIrt: 400_000, maxTotalExposureIrt: 1_000_000, maxDailyLossIrt: 50_000, autoBuy: false,
+    minScore: 70, minRR: 1.5, takeProfitAtrMult: 3, trailingStop: true, maxHoldHours: 48, btcStepIrt: 5000, btcMaxOrdersPerDay: 1500, feePct: 0.35, params: { emaFast: 20, emaSlow: 50, rsiBuyMin: 50, rsiBuyMax: 70, rsiExit: 45, volMin: 1, crossLookback: 3 } });
+  const got = await S.api("GET", "/settings"); const s = got.settings || got;
+  for (const k of ["minScore", "minRR", "takeProfitAtrMult", "trailingStop", "maxHoldHours", "btcStepIrt", "btcMaxOrdersPerDay"]) assert.ok(!(k in s), k);
+  assert.equal(s.strategy, "trend_breakout_atr_v2"); assert.equal(s.timeframe, "4h"); assert.equal(s.feePct, 0.25); assert.equal(s.params.emaTrend, 200); assert.ok(!("emaFast" in s.params));
+  assert.equal(s.capitalIrt, 3_000_000); assert.equal(s.maxOrderIrt, 400_000); assert.equal(s.autoBuy, false); assert.deepEqual(s.coins, ["btc"]);
+  await S.api("PUT", "/settings", s); // همان چیزی که فرانت پس می‌فرستد
+});
