@@ -154,10 +154,6 @@ const ENGINE_TICK_MS = Math.max(5, Number(process.env.ENGINE_TICK_SEC || 15)) * 
 const engineTick = () => worker.engineTick({}, env, ctx);
 setTimeout(engineTick, 10_000);
 setInterval(engineTick, ENGINE_TICK_MS);
-// حالت «بیتکوین»: حلقه‌ی ۱ثانیه‌ای (فقط وقتی کاربری در این حالت و در حال اجرا باشد کاری می‌کند؛ وگرنه تیک ارزان برمی‌گردد)
-const BTC_TICK_MS = Math.max(500, Number(process.env.BTC_TICK_MS || 1000));
-const btcTick = () => worker.btcTick({}, env, ctx);
-setInterval(btcTick, BTC_TICK_MS);
 
 process.on("unhandledRejection", (e) => console.error("unhandledRejection:", e && e.message));
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => server.close(() => process.exit(0)));
